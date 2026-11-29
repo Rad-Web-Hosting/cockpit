@@ -1,40 +1,18 @@
-# This file is part of Cockpit.
 #
 # Copyright (C) 2013 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
+
+m4_include([version.m4])
 AC_INIT([Cockpit],
-        [m4_esyscmd_s([if [ -f .tarball ]; then cat .tarball; else echo $(git describe | tr - . ); fi])],
+        [VERSION_NUMBER],
         [devel@lists.cockpit-project.org],
         [cockpit],
         [https://cockpit-project.org/])
 
-# The above command needs to run in a git repository or `.tarball` file needs to be
-# present. If that didn't work bail early. Cockpit needs to know its own version number
-AC_MSG_CHECKING(that PACKAGE_VERSION is properly set)
-if test -z "$PACKAGE_VERSION"; then
-  AC_MSG_RESULT(no)
-  AC_MSG_ERROR(Please build from a .git checkout or .tar.xz tarball)
-else
-  AC_MSG_RESULT(yes)
-fi
-
 AC_CONFIG_SRCDIR([src])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_AUX_DIR([tools])
-AC_CONFIG_MACRO_DIR([tools])
 
 AM_INIT_AUTOMAKE([1.11 foreign dist-xz no-dist-gzip subdir-objects])
 # we want tar-ustar to avoid introducing extra metadata (ctime, atime) which
@@ -45,9 +23,10 @@ AC_USE_SYSTEM_EXTENSIONS
 AC_SYS_LARGEFILE
 AC_PROG_RANLIB
 
-AC_CHECK_FUNCS(
-    closefrom
-)
+# This is required to find the correct `ar` for cross-compiling
+AC_CHECK_TOOL(AR, ar)
+
+AC_CHECK_FUNCS(pidfd_getpid)
 
 AM_SILENT_RULES([yes])
 
@@ -60,7 +39,7 @@ AC_MSG_RESULT($enable_prefix_only)
 
 # --enable-selinux-policy=[type]
 AC_MSG_CHECKING([whether to build selinux policy, and which])
-AC_ARG_ENABLE([selinux-policy], [AS_HELP_STRING([--enable-selinux-policy=type], [Whether to build selinux policy])])
+AC_ARG_ENABLE([selinux-policy], [AS_HELP_STRING([--enable-selinux-policy=type], [Whether to build selinux policy, and which])])
 if test "${enable_selinux_policy:=no}" = 'yes'; then
     AC_MSG_ERROR([--enable-selinux-policy requires a type (eg: targeted)])
 fi
@@ -68,93 +47,32 @@ AM_CONDITIONAL(SELINUX_POLICY_ENABLED, test "$enable_selinux_policy" != "no")
 AC_SUBST(SELINUX_POLICY_TYPE, [${enable_selinux_policy}])
 AC_MSG_RESULT($enable_selinux_policy)
 
+AC_SEARCH_LIBS([argp_parse], [argp])
+case "$ac_cv_search_argp_parse" in
+    no) AC_MSG_FAILURE([failed to find argp_parse]) ;;
+    -l*) argp_LIBS="$ac_cv_search_argp_parse" ;;
+    *) argp_LIBS= ;;
+esac
+AC_SUBST([argp_LIBS])
 
-# Initialization
-#
+AC_SEARCH_LIBS([fts_close], [fts])
+case "$ac_cv_search_fts_close" in
+    no) AC_MSG_FAILURE([failed to find fts_close]) ;;
+    -l*) fts_LIBS="$ac_cv_search_fts_close" ;;
+    *) fts_LIBS= ;;
+esac
+AC_SUBST([fts_LIBS])
 
-GLIB_VERSION="2.50"
-LIBSSH_VERSION="0.8.5"
+# pkg-config
+GLIB_API_VERSION="GLIB_VERSION_2_68"
+PKG_CHECK_MODULES(glib, [gio-2.0 >= 2.68 gio-unix-2.0])
+glib_CFLAGS="${glib_CFLAGS} -DGLIB_VERSION_MIN_REQUIRED=$GLIB_API_VERSION"
+glib_CFLAGS="${glib_CFLAGS} -DGLIB_VERSION_MAX_ALLOWED=$GLIB_API_VERSION"
 
-GIO_REQUIREMENT="gio-unix-2.0 >= $GLIB_VERSION gio-2.0 >= $GLIB_VERSION"
-LIBSYSTEMD_REQUIREMENT="libsystemd >= 235"
-JSON_GLIB_REQUIREMENT="json-glib-1.0 >= 1.4"
-POLKIT_REQUIREMENT="polkit-agent-1 >= 0.105"
-GNUTLS_REQUIREMENT="gnutls >= 3.6.0"
-KRB5_REQUIREMENT="krb5-gssapi >= 1.11 krb5 >= 1.11"
-
-PKG_CHECK_MODULES(GIO, [$GIO_REQUIREMENT])
-GLIB_VERSION_DEF="GLIB_VERSION_$(echo $GLIB_VERSION | tr '.' '_')"
-GIO_CFLAGS="$GIO_CFLAGS -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_44" # GSimpleAsyncResult
-GIO_CFLAGS="$GIO_CFLAGS -DGLIB_VERSION_MAX_ALLOWED=$GLIB_VERSION_DEF"
-
-PKG_CHECK_MODULES(LIBSYSTEMD, [$LIBSYSTEMD_REQUIREMENT])
-PKG_CHECK_MODULES(JSON_GLIB, [$JSON_GLIB_REQUIREMENT])
-PKG_CHECK_MODULES(GNUTLS, [$GNUTLS_REQUIREMENT])
-PKG_CHECK_MODULES(KRB5, [$KRB5_REQUIREMENT])
-
-COCKPIT_CFLAGS="$GIO_CFLAGS $JSON_GLIB_CFLAGS $LIBSYSTEMD_CFLAGS"
-COCKPIT_LIBS="$GIO_LIBS $JSON_GLIB_LIBS $LIBSYSTEMD_LIBS -lutil -lm"
-AC_SUBST(COCKPIT_CFLAGS)
-AC_SUBST(COCKPIT_LIBS)
-
-# bridge with optional polkit
-AC_ARG_ENABLE(polkit, AS_HELP_STRING([--disable-polkit], [Disable usage of polkit]),,enable_polkit=yes)
-
-if test "$enable_polkit" = "yes"; then
-  PKG_CHECK_MODULES(POLKIT, [$POLKIT_REQUIREMENT])
-  COCKPIT_BRIDGE_CFLAGS="$COCKPIT_CFLAGS $POLKIT_CFLAGS"
-  COCKPIT_BRIDGE_LIBS="$COCKPIT_LIBS $POLKIT_LIBS"
-  AC_DEFINE_UNQUOTED([WITH_POLKIT], [], [Build with polkit])
-else
-  COCKPIT_BRIDGE_CFLAGS="$COCKPIT_CFLAGS"
-  COCKPIT_BRIDGE_LIBS="$COCKPIT_LIBS"
-fi
-AM_CONDITIONAL(WITH_POLKIT, test "$enable_polkit" = "yes")
-AC_SUBST(COCKPIT_BRIDGE_CFLAGS)
-AC_SUBST(COCKPIT_BRIDGE_LIBS)
-
-COCKPIT_PCP_CFLAGS="$COCKPIT_CFLAGS"
-COCKPIT_PCP_LIBS="$COCKPIT_LIBS"
-AC_SUBST(COCKPIT_PCP_CFLAGS)
-AC_SUBST(COCKPIT_PCP_LIBS)
-
-COCKPIT_SESSION_CFLAGS="$KRB5_CFLAGS $LIBSYSTEMD_CFLAGS"
-COCKPIT_SESSION_LIBS="$KRB5_LIBS $LIBSYSTEMD_LIBS"
-AC_SUBST(COCKPIT_SESSION_CFLAGS)
-AC_SUBST(COCKPIT_SESSION_LIBS)
-
-PAM_COCKPIT_CERT_CFLAGS="$COCKPIT_CFLAGS"
-PAM_COCKPIT_CERT_LIBS=""
-AC_SUBST(PAM_COCKPIT_CERT_CFLAGS)
-AC_SUBST(PAM_COCKPIT_CERT_LIBS)
-
-COCKPIT_WS_CFLAGS="$COCKPIT_CFLAGS"
-COCKPIT_WS_LIBS="$COCKPIT_LIBS"
-AC_SUBST(COCKPIT_WS_CFLAGS)
-AC_SUBST(COCKPIT_WS_LIBS)
-
-COCKPIT_TLS_CFLAGS="$GNUTLS_CFLAGS"
-COCKPIT_TLS_LIBS="$GNUTLS_LIBS"
-AC_SUBST(COCKPIT_TLS_CFLAGS)
-AC_SUBST(COCKPIT_TLS_LIBS)
-
-# whether to build cockpit-ssh
-AC_ARG_ENABLE(ssh, AS_HELP_STRING([--disable-ssh], [Disable cockpit-ssh build and libssh dependency]))
-AC_MSG_CHECKING([build with cockpit-ssh])
-if test "$enable_ssh" != "no"; then
-  enable_ssh="yes"
-  AC_MSG_RESULT([$enable_ssh])
-  PKG_CHECK_MODULES(LIBSSH, [libssh >= $LIBSSH_VERSION])
-  COCKPIT_SSH_SESSION_CFLAGS="$COCKPIT_CFLAGS $LIBSSH_CFLAGS $KRB5_CFLAGS"
-  COCKPIT_SSH_SESSION_LIBS="$COCKPIT_LIBS $LIBSSH_LIBS $KRB5_LIBS"
-  AC_SUBST(COCKPIT_SSH_SESSION_LIBS)
-  AC_SUBST(COCKPIT_SSH_SESSION_CFLAGS)
-else
-  enable_ssh="no"
-  AC_MSG_RESULT([$enable_ssh])
-fi
-
-AM_CONDITIONAL(WITH_COCKPIT_SSH, test "$enable_ssh" = "yes")
+PKG_CHECK_MODULES(libsystemd, [libsystemd >= 235])
+PKG_CHECK_MODULES(json_glib, [json-glib-1.0 >= 1.4])
+PKG_CHECK_MODULES(gnutls, [gnutls >= 3.6.0])
+PKG_CHECK_MODULES(krb5, [krb5-gssapi >= 1.11 krb5 >= 1.11])
 
 # pam
 AC_CHECK_HEADER([security/pam_appl.h], ,
@@ -180,42 +98,6 @@ AC_CHECK_LIB(crypt, crypt_r, [ true ],
 )
 COCKPIT_WS_LIBS="$COCKPIT_WS_LIBS -lcrypt"
 
-# pcp
-AC_MSG_CHECKING([whether to build with PCP])
-AC_ARG_ENABLE(pcp, AS_HELP_STRING([--disable-pcp], [Disable usage of PCP]))
-
-if test "$enable_pcp" = "no"; then
-  AC_MSG_RESULT($enable_pcp)
-
-else
-  if test "$enable_pcp" = ""; then
-    disable_msg="(perhaps --disable-pcp)"
-  fi
-
-  enable_pcp="yes"
-  AC_MSG_RESULT($enable_pcp)
-
-  AC_CHECK_HEADER([pcp/pmapi.h], ,
-    [AC_MSG_ERROR([Couldn't find pcp headers $disable_msg])]
-  )
-  AC_CHECK_HEADERS([pcp/import.h pcp/pmda.h], ,
-    [AC_MSG_ERROR([Couldn't find pcp headers $disable_msg])],
-    [#include <pcp/pmapi.h>]
-  )
-  AC_CHECK_LIB(pcp, pmNewContext, [ true ],
-    [AC_MSG_ERROR([Couldn't find pcp library $disable_msg])]
-  )
-  AC_CHECK_LIB(pcp_pmda, pmdaCacheLookup, [ true ],
-    [AC_MSG_ERROR([Couldn't find pcp_pmda library $disable_msg])]
-  )
-  AC_CHECK_LIB(pcp_import, pmiStart, [ true ],
-    [AC_MSG_ERROR([Couldn't find pcp_import library $disable_msg])]
-  )
-  COCKPIT_PCP_LIBS="$COCKPIT_PCP_LIBS -lpcp -lm"
-fi
-
-AM_CONDITIONAL([ENABLE_PCP], [test "$enable_pcp" = "yes"])
-
 # systemd
 AC_ARG_WITH([systemdunitdir], [AS_HELP_STRING([--with-systemdunitdir=DIR],
                                               [directory to install systemd unit files in])])
@@ -235,15 +117,9 @@ else
 fi
 AC_SUBST([systemdunitdir], [$systemdunitdir])
 
-# Internationalization
-
-GETTEXT_PACKAGE=cockpit
-AC_SUBST([GETTEXT_PACKAGE])
-AC_DEFINE_UNQUOTED([GETTEXT_PACKAGE],["$GETTEXT_PACKAGE"],[gettext domain])
-
-# We need msgcat, msgfmt, msggrep, msgmerge, but they're all in the same
+# We need msgcat, msgfmt, and xgettext, but they're all in the same
 # package as xgettext, and we find them by PATH, so just check for the one.
-AC_PATH_PROG([XGETTEXT], [xsltproc], [no])
+AC_PATH_PROG([XGETTEXT], [xgettext], [no])
 if test "$XGETTEXT" = "no"; then
         AC_MSG_ERROR([Please install gettext tools])
 fi
@@ -256,21 +132,7 @@ AC_DEFINE_UNQUOTED([PATH_SSH_ADD], ["$SSH_ADD"], [Location of ssh-add binary])
 AC_PATH_PROG([SSH_AGENT], [ssh-agent], [/usr/bin/ssh-agent], [$PATH:/usr/local/bin:/usr/bin:/bin])
 AC_DEFINE_UNQUOTED([PATH_SSH_AGENT], ["$SSH_AGENT"], [Location of ssh-agent binary])
 
-changequote(,)dnl
-if test "x$GCC" = "xyes"; then
-  CFLAGS="-Wall \
-          -Werror=strict-prototypes -Werror=missing-prototypes \
-          -Werror=implicit-function-declaration \
-          -Werror=pointer-arith -Werror=init-self \
-          -Werror=format=2 \
-          -Werror=return-type \
-          -Werror=missing-include-dirs \
-          $CFLAGS"
-fi
-changequote([,])dnl
-
 # Address sanitizer
-
 AC_MSG_CHECKING([for asan flags])
 AC_ARG_ENABLE(asan,
               AS_HELP_STRING([--enable-asan=no/yes],
@@ -285,62 +147,6 @@ else
 fi
 AM_CONDITIONAL(WITH_ASAN, test "$enable_asan" = "yes")
 AC_MSG_RESULT($asan_status)
-
-# User and group for running cockpit web server (cockpit-tls or -ws in customized setups)
-
-AC_ARG_WITH(cockpit_user,
-	    AS_HELP_STRING([--with-cockpit-user=<user>],
-			   [User for running cockpit (root)]
-                          )
-           )
-AC_ARG_WITH(cockpit_group,
-	    AS_HELP_STRING([--with-cockpit-group=<group>],
-			   [Group for running cockpit]
-                          )
-           )
-if test -z "$with_cockpit_user"; then
-    COCKPIT_USER=root
-    COCKPIT_GROUP=
-else
-    COCKPIT_USER=$with_cockpit_user
-    if test -z "$with_cockpit_group"; then
-        COCKPIT_GROUP=$with_cockpit_user
-    else
-	COCKPIT_GROUP=$with_cockpit_group
-    fi
-fi
-
-AC_SUBST(COCKPIT_USER)
-AC_SUBST(COCKPIT_GROUP)
-
-# User for running cockpit-ws instances from cockpit-tls
-
-AC_ARG_WITH(cockpit_ws_instance_user,
-	    AS_HELP_STRING([--with-cockpit-ws-instance-user=<user>],
-			   [User for running cockpit-ws instances from cockpit-tls (root)]
-                          )
-           )
-AC_ARG_WITH(cockpit_ws_instance_group,
-	    AS_HELP_STRING([--with-cockpit-ws-instance-group=<group>],
-			   [Group for running cockpit-ws instances from cockpit-tls]
-                          )
-           )
-if test -z "$with_cockpit_ws_instance_user"; then
-    if test "$COCKPIT_USER" != "root"; then
-        AC_MSG_ERROR([--with-cockpit-ws-instance-user is required when setting --with-cockpit-user])
-    fi
-    COCKPIT_WSINSTANCE_USER=root
-else
-    COCKPIT_WSINSTANCE_USER=$with_cockpit_ws_instance_user
-    if test -z "$with_cockpit_ws_instance_group"; then
-        COCKPIT_WSINSTANCE_GROUP=$with_cockpit_ws_instance_user
-    else
-        COCKPIT_WSINSTANCE_GROUP=$with_cockpit_ws_instance_group
-    fi
-fi
-
-AC_SUBST(COCKPIT_WSINSTANCE_USER)
-AC_SUBST(COCKPIT_WSINSTANCE_GROUP)
 
 # admin users group
 AC_ARG_WITH([admin-group],
@@ -360,6 +166,28 @@ AC_ARG_WITH([admin-group],
             ])
 AC_SUBST(admin_group)
 
+# Default PATH for cockpit-session
+AC_ARG_WITH([default-session-path],
+            [AS_HELP_STRING([--with-default-session-path=PATH],
+                            [The value for the PATH environment variable in a session started by cockpit-session])],
+            [default_session_path=$withval],
+            [
+              AC_MSG_CHECKING([for cockpit-session PATH value])
+              if test "$(readlink /sbin)" == "usr/bin"; then
+                 # This is Arch where "sbin" is symlinked to "bin" and
+                 # "/bin" is symlinked to "/usr/bin".  We use the
+                 # normal Arch PATH which omits "sbin" and "/bin" for
+                 # those reasons.  Otherwise "pkexec" will find
+                 # cockpit-bridge in "/usr/sbin" and our rule won't
+                 # match.
+                 default_session_path=/usr/local/sbin:/usr/local/bin:/usr/bin
+              else
+                 default_session_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+              fi
+              AC_MSG_RESULT([$default_session_path])
+            ])
+AC_DEFINE_UNQUOTED([DEFAULT_SESSION_PATH], ["$default_session_path"], [Default value of PATH for cockpit-session])
+
 # Documentation
 
 AC_MSG_CHECKING([whether to build documentation])
@@ -369,31 +197,44 @@ AC_ARG_ENABLE(doc,
              )
 
 if test "$enable_doc" = "no"; then
-        AC_MSG_RESULT($enable_doc)
+  AC_MSG_RESULT($enable_doc)
 
 else
-        if test "$enable_doc" = ""; then
-                disable_msg="(perhaps --disable-doc)"
-        fi
+  if test "$enable_doc" = ""; then
+    disable_msg="(perhaps --disable-doc)"
+  fi
 
-        enable_doc="yes"
-        AC_MSG_RESULT($enable_doc)
+  enable_doc="yes"
+  AC_MSG_RESULT($enable_doc)
 
-        AC_PATH_PROG([XSLTPROC], [xsltproc], [no])
-        if test "$XSLTPROC" = "no"; then
-                AC_MSG_ERROR([the xsltproc command was not found $disable_msg])
-        fi
+  has_asciidoctor="no"
+  AC_MSG_RESULT($has_asciidoctor)
 
-        AC_PATH_PROG([XMLTO], [xmlto], [no])
-        if test "$XMLTO" = "no"; then
-                AC_MSG_ERROR([the xmlto command was not found $disable_msg])
-        fi
+  AC_PATH_PROG([ASCIIDOCTOR], [asciidoctor], [no])
+  if test "$ASCIIDOCTOR" != "no"; then
+    has_asciidoctor="yes"
+    AC_SUBST(ASCIIDOCTOR)
+  fi
 
-        AC_SUBST(XSLTPROC)
-        AC_SUBST(XMLTO)
 fi
 
 AM_CONDITIONAL([ENABLE_DOC], [test "$enable_doc" = "yes"])
+AM_CONDITIONAL([HAS_ASCIIDOCTOR], [test "$has_asciidoctor" = "yes"])
+
+# Default for AllowMultiHost
+
+AC_MSG_CHECKING([for AllowMultiHost default])
+AC_ARG_ENABLE(multihost,
+              AS_HELP_STRING([--enable-multihost],
+                             [Set AllowMultiHost to true by default]),
+              [], [enable_multihost=no])
+AC_MSG_RESULT($enable_multihost)
+if test "$enable_multihost" = "no"; then
+   multihost_def=0
+else
+   multihost_def=1
+fi
+AC_DEFINE_UNQUOTED(ALLOW_MULTIHOST_DEFAULT, [$multihost_def], [default for AllowMultiHost configuration setting])
 
 # cockpit-client
 AC_MSG_CHECKING([whether to install cockpit-client])
@@ -478,7 +319,6 @@ AC_SUBST(PAM_LIBS)
 
 AC_CONFIG_FILES([
 Makefile
-doc/guide/version
 src/tls/cockpit-certificate-helper
 src/ws/cockpit-desktop
 ])
@@ -507,23 +347,19 @@ echo "
         cflags:                     ${CFLAGS}
         cppflags:                   ${CPPFLAGS}
 
-        cockpit-ws user:            ${COCKPIT_USER}
-        cockpit-ws group:           ${COCKPIT_GROUP}
-        cockpit-ws instance user:   ${COCKPIT_WSINSTANCE_USER}
-        cockpit-ws instance group:  ${COCKPIT_WSINSTANCE_GROUP}
         admin group:                ${admin_group}
+        cockpit-session PATH:       ${default_session_path}
 
         Building docs:              ${enable_doc}
+        Has asciidoctor:            ${has_asciidoctor}
+
         Debug mode:                 ${debug_status}
         Node environment:           ${NODE_ENV}
         With coverage:              ${enable_coverage}
         With address sanitizer:     ${asan_status}
-        With PCP:                   ${enable_pcp}
-        With polkit:                ${enable_polkit}
         SELinux Policy:             ${enable_selinux_policy}
 
         cockpit-client:             ${enable_cockpit_client}
-        cockpit-ssh:                ${enable_ssh}
 
         ssh-add:                    ${SSH_ADD}
         ssh-agent:                  ${SSH_AGENT}

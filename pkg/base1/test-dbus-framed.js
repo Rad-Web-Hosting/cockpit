@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 import QUnit from "qunit-tests";
 
@@ -9,12 +10,12 @@ function parent_window(assert) {
     assert.expect(4);
     window.assert = assert; // for the child frame
 
-    document.getElementById("qunit-header").innerHTML = "Cockpit Parent Frame";
+    document.getElementById("qunit-header").textContent = "Cockpit Parent Frame";
     window.name = "cockpit1";
     let initialized = false;
     let frame;
 
-    cockpit.transport.filter((message, channel, control) => {
+    cockpit.transport.filter((message, channel, control) => { // eslint-disable-line array-callback-return
         if (initialized) {
             /* Inject an unknown message that gets sent
                      * before the reply
@@ -37,8 +38,13 @@ function parent_window(assert) {
             done();
         } else if (message.indexOf('"init"') !== -1) {
             initialized = true;
-            frame.postMessage('\n{ "command": "init", "version": 1, "a": "b", "host" : "localhost"  }',
-                              cockpit.transport.origin);
+            frame.postMessage("\n" + JSON.stringify({
+                command: "init",
+                version: 1,
+                a: "b",
+                host: "localhost",
+                "channel-seed": cockpit.transport.options["channel-seed"] + "1!",
+            }), cockpit.transport.origin);
         } else {
             const ret = cockpit.transport.inject(message);
             if (!ret) console.error("inject failed");

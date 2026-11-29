@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 import QUnit from "qunit-tests";
 
@@ -5,7 +6,7 @@ function test_storage (assert, storage, cockpitStorage) {
     assert.expect(29);
     storage.clear();
     window.mock = {
-        pathname : "/cockpit+test/test"
+        pathname: "/cockpit+test/test"
     };
 
     assert.equal(cockpitStorage.prefixedKey("key1"), "cockpit+test:key1", "prefixed key has application");
@@ -78,6 +79,4 @@ QUnit.test("session-storage", function (assert) {
 });
 
 // Start tests after we have a user object
-cockpit.user().done(function (user) {
-    QUnit.start();
-});
+cockpit.user().then(QUnit.start);

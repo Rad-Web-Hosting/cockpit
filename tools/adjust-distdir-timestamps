@@ -7,13 +7,13 @@ set -eu
 
 distdir="$1"
 
-# This will work for .git or for .tarball
+# This will work for git or for tarball
 #
 # Note: we give the .tarball file the exact same timestamp as the git commit,
 # so producing a tarball from a tarball should also create the exact same
 # output.
 
-stamp="$(git show --format=%ct --no-patch 2>/dev/null || stat -c %Y .tarball)"
+stamp="$(cd "${0%/*}/.." && git show --format=%ct --no-patch 2>/dev/null || stat -c %Y version.m4)"
 
 test -n "${stamp}"
 
@@ -21,6 +21,10 @@ timestamp() {
     find "$@" -exec touch -d "@${stamp}" '{}' '+'
     stamp="$((stamp + 1))"
 }
+
+# we add the date of the release to the Cockpit Client metainfo
+sed -i "s/@DATE@/$(date -d@${stamp} +'%Y-%m-%d')/" \
+    "${distdir}/src/client/org.cockpit_project.CockpitClient.metainfo.xml"
 
 # all files get the same timestamp as the commit date
 timestamp "${distdir}"
@@ -39,12 +43,6 @@ timestamp "${distdir}/package-lock.json"
 
 # and dist/ needs to be newer than that
 timestamp "${distdir}/dist"
-
-# we generate these files during `make dist`
-timestamp \
-    "${distdir}/.tarball" \
-    "${distdir}/tools/debian/copyright" \
-    "${distdir}/tools/cockpit.spec"
 
 # finally, the directories should be newer than everything else
 timestamp "${distdir}" -type d

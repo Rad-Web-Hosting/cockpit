@@ -1,42 +1,30 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2021 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import React, { useState, useEffect } from 'react';
 
+import { Alert, AlertActionLink } from "@patternfly/react-core/dist/esm/components/Alert/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { CodeBlockCode } from "@patternfly/react-core/dist/esm/components/CodeBlock/index.js";
+import { DescriptionList, DescriptionListDescription, DescriptionListGroup, DescriptionListTerm } from "@patternfly/react-core/dist/esm/components/DescriptionList/index.js";
+import { ExpandableSection } from "@patternfly/react-core/dist/esm/components/ExpandableSection/index.js";
+import { Form, FormGroup } from "@patternfly/react-core/dist/esm/components/Form/index.js";
 import {
-    Alert, AlertActionLink,
-    Button,
-    CodeBlockCode,
-    DescriptionList, DescriptionListDescription, DescriptionListGroup, DescriptionListTerm,
-    ExpandableSection,
-    Form, FormGroup,
-    Modal,
-    TextInput,
-} from '@patternfly/react-core';
+    Modal, ModalBody, ModalFooter, ModalHeader
+} from '@patternfly/react-core/dist/esm/components/Modal/index.js';
+import { TextInput } from "@patternfly/react-core/dist/esm/components/TextInput/index.js";
 import { CheckIcon, ExclamationCircleIcon, InProgressIcon } from "@patternfly/react-icons";
 
 import cockpit from "cockpit";
-import { Privileged } from "cockpit-components-privileged.jsx";
+import { Privileged } from "cockpit-components-privileged";
 import { superuser } from "superuser";
 import { useEvent } from "hooks.js";
+import { FormHelper } from "cockpit-components-form-helper";
 import { install_dialog } from "cockpit-components-install-dialog.jsx";
-import * as packagekit from "packagekit.js";
+import { useDialogs } from "dialogs.jsx";
+import { getPackageManager } from 'packagemanager';
 
 import "./realmd.scss";
 
@@ -66,13 +54,12 @@ export class RealmdClient {
     onClose(ev, options) {
         if (options.problem === "not-found") {
             // see if we can install it
-            packagekit.detect().then(exists => {
-                if (exists) {
-                    this.error = _("Joining a domain requires installation of realmd");
-                    this.install_realmd = true;
-                } else {
-                    this.error = _("Cannot join a domain because realmd is not available on this system");
-                }
+            getPackageManager().then(() => {
+                this.error = _("Joining a domain requires installation of realmd");
+                this.install_realmd = true;
+                this.dispatchEvent("changed");
+            }).catch(exc => {
+                this.error = _("Cannot join a domain because realmd is not available on this system");
                 this.dispatchEvent("changed");
             });
         } else {
@@ -96,6 +83,15 @@ export class RealmdClient {
     }
 
     initProxy() {
+        // Ignore intermediate states of superuser.allowed to
+        // avoid initializing the proxy twice during page
+        // load. This is less wasteful and helps the tests avoid
+        // race conditions. We are guaranteed to see a real "true"
+        // or "false" value eventually.
+        //
+        if (superuser.allowed === null)
+            return;
+
         if (this.dbus_realmd) {
             this.dbus_realmd.removeEventListener("close", this.onClose);
             this.dbus_realmd.close();
@@ -106,14 +102,14 @@ export class RealmdClient {
         this.dbus_realmd.watch(MANAGER);
         this.dbus_realmd.addEventListener("close", this.onClose);
 
-        this.realms = this.dbus_realmd.proxies(REALM);
+        this.realms = this.dbus_realmd.proxies(REALM, MANAGER);
         this.realms.addEventListener("changed", this.onRealmsChanged);
     }
 
     checkRealm(name) {
         return this.dbus_realmd.call(MANAGER, PROVIDER, "Discover", [name, {}])
                 .then(([relevance, realms]) => {
-                    if (realms.length == 0)
+                    if (realms.length === 0)
                         return { result: false };
 
                     // the first realm
@@ -142,7 +138,7 @@ export class RealmdClient {
             return kerberosMembership.call("Join", [credentials, options])
                     .then(() => this.installWSCredentials(realm, user, password))
                     .catch(ex => {
-                        if (ex.name == "org.freedesktop.realmd.Error.Cancelled")
+                        if (ex.name === "org.freedesktop.realmd.Error.Cancelled")
                             return Promise.resolve();
                         ex.diagnostics = diagnostics;
                         return Promise.reject(ex);
@@ -176,6 +172,7 @@ export class RealmdClient {
                     const proc = cockpit.spawn([helper, "ipa", "request", kerberos.RealmName, user],
                                                { superuser: "require", err: "message" });
                     proc.input(password);
+                    proc.catch(ex => console.warn("Failed to run", helper, "ipa request:", ex.toString()));
                     return proc;
                 })
                 .catch(() => true); // no Kerberos domain? nevermind then
@@ -185,6 +182,12 @@ export class RealmdClient {
         // skip this on remote ssh hosts, only set up ws hosts
         if (cockpit.transport.host !== "localhost")
             return Promise.resolve();
+
+        const server_sw = find_detail(realm, "server-software");
+        if (server_sw !== "ipa") {
+            console.log("cleaning up ws credentials not supported for server software", server_sw);
+            return Promise.resolve();
+        }
 
         const kerberos = this.dbus_realmd.proxy(KERBEROS, realm.path);
         return kerberos.wait()
@@ -235,7 +238,8 @@ function find_detail(realm, field) {
     return result;
 }
 
-const LeaveDialog = ({ realmd_client, onClose }) => {
+const LeaveDialog = ({ realmd_client }) => {
+    const Dialogs = useDialogs();
     const [expanded, setExpanded] = useState(false);
     const [pending, setPending] = useState(false);
     const [error, setError] = useState(null);
@@ -244,7 +248,7 @@ const LeaveDialog = ({ realmd_client, onClose }) => {
     const onLeave = () => {
         setPending(true);
         realmd_client.leave(realm)
-                .then(onClose)
+                .then(Dialogs.close)
                 .catch(err => {
                     console.warn("Failed to leave domain:", err.toString());
                     setPending(false);
@@ -254,73 +258,61 @@ const LeaveDialog = ({ realmd_client, onClose }) => {
 
     return (
         <Modal id="realms-leave-dialog" isOpen position="top" variant="medium"
-               onClose={onClose}
-               footer={
-                   <>
-                       { error && <Alert variant="danger" isInline className="realms-op-error" title={error.toString()} /> }
-                       <Button variant="secondary" isDisabled={pending} onClick={onClose}>{ _("Close") }</Button>
-                   </>
-               }
-               title={ _("dialog-title", "Domain") }>
-            <DescriptionList isHorizontal>
-                <DescriptionListGroup>
-                    <DescriptionListTerm>{ _("Domain") }</DescriptionListTerm>
-                    <DescriptionListDescription id="realms-op-info-domain">
-                        { realm && realm.Name }
-                    </DescriptionListDescription>
-                </DescriptionListGroup>
-                <DescriptionListGroup>
-                    <DescriptionListTerm>{ _("Login format") }</DescriptionListTerm>
-                    <DescriptionListDescription id="realms-op-info-login-format">{
-                        realm && realm.LoginFormats && realm.LoginFormats.length > 0
-                            ? realm.LoginFormats[0].replace("%U", "username")
-                            : null
-                    }</DescriptionListDescription>
-                </DescriptionListGroup>
-                <DescriptionListGroup>
-                    <DescriptionListTerm>{ _("Server software") }</DescriptionListTerm>
-                    <DescriptionListDescription id="realms-op-info-server-sw">
-                        { find_detail(realm, "server-software") }
-                    </DescriptionListDescription>
-                </DescriptionListGroup>
-                <DescriptionListGroup>
-                    <DescriptionListTerm>{ _("Client software") }</DescriptionListTerm>
-                    <DescriptionListDescription id="realms-op-info-client-sw">
-                        { find_detail(realm, "client-software") }
-                    </DescriptionListDescription>
-                </DescriptionListGroup>
-            </DescriptionList>
+            onClose={Dialogs.close}
+        >
+            <ModalHeader title={ _("dialog-title", "Domain") } />
+            <ModalBody>
+                <DescriptionList isHorizontal>
+                    <DescriptionListGroup>
+                        <DescriptionListTerm>{ _("Domain") }</DescriptionListTerm>
+                        <DescriptionListDescription id="realms-op-info-domain">
+                            { realm && realm.Name }
+                        </DescriptionListDescription>
+                    </DescriptionListGroup>
+                    <DescriptionListGroup>
+                        <DescriptionListTerm>{ _("Login format") }</DescriptionListTerm>
+                        <DescriptionListDescription id="realms-op-info-login-format">{
+                            realm && realm.LoginFormats && realm.LoginFormats.length > 0
+                                ? realm.LoginFormats[0].replace("%U", "username")
+                                : null
+                        }</DescriptionListDescription>
+                    </DescriptionListGroup>
+                    <DescriptionListGroup>
+                        <DescriptionListTerm>{ _("Server software") }</DescriptionListTerm>
+                        <DescriptionListDescription id="realms-op-info-server-sw">
+                            { find_detail(realm, "server-software") }
+                        </DescriptionListDescription>
+                    </DescriptionListGroup>
+                    <DescriptionListGroup>
+                        <DescriptionListTerm>{ _("Client software") }</DescriptionListTerm>
+                        <DescriptionListDescription id="realms-op-info-client-sw">
+                            { find_detail(realm, "client-software") }
+                        </DescriptionListDescription>
+                    </DescriptionListGroup>
+                </DescriptionList>
 
-            <ExpandableSection toggleText={ _("Leave domain") } isExpanded={expanded}
-                                onToggle={ e => setExpanded(e) }>
-                <Alert variant="warning" isInline
-                        title={ realm && realm.Name ? cockpit.format(_("Leave $0"), realm.Name) : _("Leave domain") }
-                        actionLinks={
-                            <Button variant="danger" id="realms-op-leave" isDisabled={pending} onClick={onLeave}>{ _("Leave domain") }</Button>
-                        }>
-                    { _("After leaving the domain, only users with local credentials will be able to log into this machine. This may also affect other services as DNS resolution settings and the list of trusted CAs may change.") }
-                </Alert>
-            </ExpandableSection>
+                <ExpandableSection toggleText={ _("Leave domain") } isExpanded={expanded}
+                                    onToggle={ e => setExpanded(e) }>
+                    <Alert variant="warning" isInline
+                            title={ realm && realm.Name ? cockpit.format(_("Leave $0"), realm.Name) : _("Leave domain") }
+                            actionLinks={
+                                <Button variant="danger" id="realms-op-leave" isDisabled={pending} onClick={onLeave}>{ _("Leave domain") }</Button>
+                            }>
+                        { _("After leaving the domain, only users with local credentials will be able to log into this machine. This may also affect other services as DNS resolution settings and the list of trusted CAs may change.") }
+                    </Alert>
+                </ExpandableSection>
+            </ModalBody>
+            <ModalFooter>
+                { error && <Alert variant="danger" isInline className="realms-op-error" title={error.toString()} /> }
+                <Button variant="secondary" isDisabled={pending} onClick={Dialogs.close}>{ _("Close") }</Button>
+            </ModalFooter>
         </Modal>);
-};
-
-const DOMAIN_VALID_HELPER_TEXT = {
-    default: _("Validating address"),
-    success: _("Contacted domain"),
-    error: _("Domain could not be contacted"),
-    unsupported: _("Domain is not supported"),
-};
-
-const DOMAIN_VALID_HELPER_ICON = {
-    default: <InProgressIcon />,
-    success: <CheckIcon />,
-    error: <ExclamationCircleIcon />,
-    unsupported: <ExclamationCircleIcon />,
 };
 
 let domainValidateTimeout;
 
-const JoinDialog = ({ realmd_client, onClose }) => {
+const JoinDialog = ({ realmd_client }) => {
+    const Dialogs = useDialogs();
     const [pending, setPending] = useState(false);
     const [address, setAddress] = useState("");
     const [addressValid, setAddressValid] = useState(null); // success, error, unsupported, default (for pending check)
@@ -340,7 +332,7 @@ const JoinDialog = ({ realmd_client, onClose }) => {
                         setRealm(reply.realm);
 
                         // handle initial auto-detection
-                        if (name == "") {
+                        if (name === "") {
                             if (!address)
                                 setAddress(reply.realm.Name);
                         }
@@ -374,7 +366,7 @@ const JoinDialog = ({ realmd_client, onClose }) => {
         setDiagnosticsExpanded(null);
         setPending(true);
         realmd_client.join(realm, kerberosMembership, admin, adminPassword)
-                .then(onClose)
+                .then(Dialogs.close)
                 .catch(err => {
                     setPending(false);
                     setError(err);
@@ -385,6 +377,20 @@ const JoinDialog = ({ realmd_client, onClose }) => {
     useEffect(() => checkAddress(""), []); // eslint-disable-line react-hooks/exhaustive-deps
 
     const join_disabled = pending || addressValid !== "success" || !admin || !kerberosMembership;
+
+    const DOMAIN_VALID_HELPER_TEXT = {
+        default: _("Validating address"),
+        success: _("Contacted domain"),
+        error: _("Domain could not be contacted"),
+        unsupported: _("Domain is not supported"),
+    };
+
+    const DOMAIN_VALID_HELPER_ICON = {
+        default: <InProgressIcon />,
+        success: <CheckIcon />,
+        error: <ExclamationCircleIcon />,
+        unsupported: <ExclamationCircleIcon />,
+    };
 
     const domainHelperText = DOMAIN_VALID_HELPER_TEXT[addressValid];
     const domainHelperIcon = DOMAIN_VALID_HELPER_ICON[addressValid];
@@ -402,50 +408,49 @@ const JoinDialog = ({ realmd_client, onClose }) => {
 
     return (
         <Modal id="realms-join-dialog" isOpen position="top" variant="medium"
-               onClose={onClose}
-               footer={
-                   <>
-                       { errorAlert }
-                       <Button variant="primary"
-                               isDisabled={join_disabled}
-                               onClick={onJoin}
-                               isLoading={pending}
-                               spinnerAriaValueText={ pending ? _("Joining") : null }>
-                           { _("Join") }
-                       </Button>
-                       <Button variant="link" isDisabled={pending} onClick={onClose}>{ _("Cancel") }</Button>
-                       { pending && <span className="realms-op-wait-message">{ _("This may take a while") }</span> }
-                   </>
-               }
-               title={ _("dialog-title", "Join a domain") }>
-            <Form isHorizontal onSubmit={onJoin}>
-                <FormGroup label={ _("Domain address") } fieldId="realms-op-address" validated={addressValid}
-                           helperText={domainHelperText} helperTextInvalid={domainHelperText}
-                           helperTextIcon={domainHelperIcon} helperTextInvalidIcon={domainHelperIcon}>
-                    <TextInput id="realms-op-address" placeholder="domain.example.com"
-                               data-discover={ (!addressValid || addressValid == "default") ? null : "done" }
-                               value={address} onChange={validateAddress} isDisabled={pending} />
-                </FormGroup>
+            onClose={Dialogs.close}
+        >
+            <ModalHeader title={ _("dialog-title", "Join a domain") } />
+            <ModalBody>
+                <Form isHorizontal onSubmit={onJoin}>
+                    <FormGroup label={ _("Domain address") } fieldId="realms-op-address" validated={addressValid}>
+                        <TextInput id="realms-op-address" placeholder="domain.example.com"
+                                   data-discover={ (!addressValid || addressValid === "default") ? null : "done" }
+                                   autoComplete="url"
+                                   value={address} onChange={(_event, value) => validateAddress(value)} isDisabled={pending} />
+                    </FormGroup>
 
-                <FormGroup label={ _("Domain administrator name") } fieldId="realms-op-admin">
-                    <TextInput id="realms-op-admin" placeholder="admin" value={admin} onChange={setAdmin} isDisabled={pending} />
-                </FormGroup>
-                <FormGroup label={ _("Domain administrator password") } fieldId="realms-op-admin-password">
-                    <TextInput id="realms-op-admin-password" type="password" value={adminPassword} onChange={setAdminPassword} isDisabled={pending} />
-                </FormGroup>
-            </Form>
+                    <FormGroup label={ _("Domain administrator name") } fieldId="realms-op-admin">
+                        <TextInput id="realms-op-admin" placeholder="admin" value={admin} autoComplete="username" onChange={(_event, value) => setAdmin(value)} isDisabled={pending} />
+                    </FormGroup>
+                    <FormGroup label={ _("Domain administrator password") } fieldId="realms-op-admin-password">
+                        <TextInput id="realms-op-admin-password" type="password" value={adminPassword} autoComplete="current-password" onChange={(_event, value) => setAdminPassword(value)} isDisabled={pending} />
+                    </FormGroup>
+                    <FormHelper fieldId="realms-op-address" helperText={domainHelperText} helperTextInvalid={addressValid === "error" && domainHelperText} icon={domainHelperIcon} />
+                </Form>
+            </ModalBody>
+            <ModalFooter>
+                { errorAlert }
+                <Button variant="primary"
+                        isDisabled={join_disabled}
+                        onClick={onJoin}
+                        isLoading={pending}
+                        spinnerAriaValueText={ pending ? _("Joining") : null }>
+                    { _("Join") }
+                </Button>
+                <Button variant="link" isDisabled={pending} onClick={Dialogs.close}>{ _("Cancel") }</Button>
+                { pending && <span className="realms-op-wait-message">{ _("This may take a while") }</span> }
+            </ModalFooter>
         </Modal>);
 };
 
 export const RealmButton = ({ realmd_client }) => {
-    const [showLeaveDialog, setShowLeaveDialog] = useState(false);
-    const [showJoinDialog, setShowJoinDialog] = useState(false);
-
+    const Dialogs = useDialogs();
     useEvent(realmd_client, "changed");
     useEvent(superuser, "changed");
 
     const buttonTooltip = superuser.allowed ? realmd_client.error : _("Not permitted to configure realms");
-    const buttonText = realmd_client.joined.length ? realmd_client.joined.map(r => r.Name).join(", ") : _("Join domain");
+    const buttonText = !realmd_client.install_realmd ? (realmd_client.joined.length ? realmd_client.joined.map(r => r.Name).join(", ") : _("Join domain")) : _("Install realmd support");
     const buttonDisabled = !superuser.allowed || (realmd_client.error && !realmd_client.install_realmd);
 
     const onClicked = () => {
@@ -456,22 +461,19 @@ export const RealmButton = ({ realmd_client }) => {
             install_promise.then(success => success && onClicked());
             return null;
         }
-        realmd_client.joined.length > 0 ? setShowLeaveDialog(true) : setShowJoinDialog(true);
+        realmd_client.joined.length > 0
+            ? Dialogs.show(<LeaveDialog realmd_client={realmd_client} />)
+            : Dialogs.show(<JoinDialog realmd_client={realmd_client} />);
     };
 
     return (
-        <>
-            <Privileged allowed={ superuser.allowed && !realmd_client.error }
-                        tooltipId="system_information_domain_tooltip"
-                        excuse={ buttonTooltip }>
-                <Button id="system_information_domain_button" variant="link"
-                        onClick={onClicked}
-                        isInline isDisabled={buttonDisabled} aria-label={_("Join domain")}>
-                    { buttonText }
-                </Button>
-            </Privileged>
-
-            { showLeaveDialog && <LeaveDialog realmd_client={realmd_client} onClose={ () => setShowLeaveDialog(false) } /> }
-            { showJoinDialog && <JoinDialog realmd_client={realmd_client} onClose={ () => setShowJoinDialog(false) } /> }
-        </>);
+        <Privileged allowed={ superuser.allowed && !realmd_client.error }
+                    tooltipId="system_information_domain_tooltip"
+                    excuse={ buttonTooltip }>
+            <Button id="system_information_domain_button" variant="link"
+                    onClick={onClicked}
+                    isInline isDisabled={buttonDisabled} aria-label={buttonText}>
+                { buttonText }
+            </Button>
+        </Privileged>);
 };

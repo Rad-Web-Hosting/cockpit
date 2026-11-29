@@ -1,49 +1,43 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2016 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
-import '../lib/patternfly/patternfly-4-cockpit.scss';
+import '../lib/patternfly/patternfly-6-cockpit.scss';
 import 'polyfills'; // once per application
+import 'cockpit-dark-theme'; // once per page
 
 import cockpit from "cockpit";
 
 import React from "react";
-import ReactDOM from "react-dom";
+import { createRoot } from "react-dom/client";
 
 import { KdumpPage } from "./kdump-view.jsx";
 import * as kdumpClient from "./kdump-client.js";
 import { superuser } from "superuser";
+import { WithDialogs } from "dialogs.jsx";
+
+import './kdump.scss';
 
 superuser.reload_page_on_change();
 
 const initStore = function(rootElement) {
+    const root = createRoot(rootElement);
     const dataStore = { };
     dataStore.domRootElement = rootElement;
 
     dataStore.kdumpClient = new kdumpClient.KdumpClient();
 
-    dataStore.applySettings = settings =>
+    dataStore.saveSettings = settings =>
         dataStore.kdumpClient.validateSettings(settings)
                 .then(() => dataStore.kdumpClient.writeSettings(settings));
 
+    dataStore.exportConfig = settings =>
+        dataStore.kdumpClient.exportConfig(settings);
+
     // whether we're actively trying to change the state
     dataStore.stateChanging = false;
-    function setServiceState(desiredState) {
+    function setServiceState(_event, desiredState) {
         if (dataStore.stateChanging) {
             console.log("already trying to change state");
             return;
@@ -51,48 +45,58 @@ const initStore = function(rootElement) {
         const promise = desiredState ? dataStore.kdumpClient.ensureOn() : dataStore.kdumpClient.ensureOff();
         dataStore.stateChanging = true;
         dataStore.render();
-        promise.finally(function() {
-            dataStore.stateChanging = false;
-            dataStore.render();
-        });
+        promise
+                .catch(error => console.warn("Failed to change kdump state:", error))
+                .finally(() => {
+                    dataStore.stateChanging = false;
+                    dataStore.render();
+                });
     }
     const render = function() {
-        ReactDOM.render(React.createElement(KdumpPage, {
+        root.render(<WithDialogs>{React.createElement(KdumpPage, {
             kdumpActive: false,
             onSetServiceState: setServiceState,
             stateChanging: dataStore.stateChanging,
             reservedMemory: dataStore.kdumpMemory,
             kdumpStatus: dataStore.kdumpStatus,
-            onApplySettings: dataStore.applySettings,
+            kdumpCmdlineEnabled: dataStore.crashkernel || false,
+            onSaveSettings: dataStore.saveSettings,
             onCrashKernel: dataStore.kdumpClient.crashKernel,
-        }), rootElement);
+            exportConfig: dataStore.exportConfig,
+        })}</WithDialogs>);
     };
     dataStore.render = render;
 
+    const crashkernelPromise = cockpit.file("/proc/cmdline").read()
+            .then(content => {
+                if (content !== null) {
+                    dataStore.crashkernel = content.indexOf('crashkernel=') !== -1;
+                }
+            })
+            .catch(err => console.error("cannot read /proc/cmdline", err));
+
     // read memory reserved for kdump from system
     dataStore.kdumpMemory = undefined;
-    // HACK cockpit.file() can't be used for /sys yet, since those files can't be mapped
-    // https://github.com/cockpit-project/cockpit/issues/5597
-    // cockpit.file("/sys/kernel/kexec_crash_size").read()
-    cockpit.spawn(["cat", "/sys/kernel/kexec_crash_size"])
+    const crashsizePromise = cockpit.file("/sys/kernel/kexec_crash_size").read()
             .then(content => {
                 const value = parseInt(content, 10);
                 if (!isNaN(value)) {
                 // if it's only a number, guess from the size what units we should use
-                // https://access.redhat.com/solutions/59432 states limit to be 896M and the auto at 768M max
-                // default unit is M
-                    if (value >= 1000000)
-                        dataStore.kdumpMemory = cockpit.format_bytes(value);
-                    else if (value >= 1000)
-                        dataStore.kdumpMemory = cockpit.format_bytes(value * 1024);
+                // https://access.redhat.com/solutions/59432 states limit to be 896MiB and the auto at 768MiB max
+                // default unit is MiB
+                    if (value >= 1024 * 1024)
+                        dataStore.kdumpMemory = value;
+                    else if (value >= 1024)
+                        dataStore.kdumpMemory = value * 1024;
                     else
-                        dataStore.kdumpMemory = cockpit.format_bytes(value * 1024 * 1024);
+                        dataStore.kdumpMemory = value * 1024 * 1024;
                 } else {
-                    dataStore.kdumpMemory = content.trim();
+                    dataStore.kdumpMemory = 0;
                 }
             })
-            .catch(() => { dataStore.kdumpMemory = "error" })
-            .finally(render);
+            .catch(() => { dataStore.kdumpMemory = "error" });
+
+    Promise.allSettled([crashkernelPromise, crashsizePromise]).then(render);
 
     // catch kdump config and service changes
     dataStore.kdumpClient.addEventListener('kdumpStatusChanged', function(event, status) {

@@ -1,33 +1,19 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2021 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from "cockpit";
 import React from 'react';
 import { useEvent } from "hooks";
 
-import {
-    Button,
-    Card, CardActions, CardBody, CardTitle, CardHeader,
-    Flex, Gallery,
-    Page, PageSection, PageSectionVariants,
-    Text, TextVariants,
-} from "@patternfly/react-core";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { Label } from "@patternfly/react-core/dist/esm/components/Label/index.js";
+import { Card, CardBody, CardHeader, CardTitle } from '@patternfly/react-core/dist/esm/components/Card/index.js';
+import { Flex, FlexItem } from "@patternfly/react-core/dist/esm/layouts/Flex/index.js";
+import { Gallery } from "@patternfly/react-core/dist/esm/layouts/Gallery/index.js";
+import { Page, PageSection, } from "@patternfly/react-core/dist/esm/components/Page/index.js";
+import { ConnectedIcon } from "@patternfly/react-icons";
 
 import { FirewallSwitch } from "./firewall-switch.jsx";
 import { ListingTable } from "cockpit-components-table.jsx";
@@ -38,6 +24,8 @@ import { NetworkPlots } from "./plots";
 import firewall from './firewall-client.js';
 import {
     device_state_text,
+    has_group,
+    is_loopback,
     is_managed,
     render_active_connection,
 } from './interfaces.js';
@@ -51,27 +39,21 @@ export const NetworkPage = ({ privileged, operationInProgress, usage_monitor, pl
     const managed = [];
     const unmanaged = [];
     const plot_ifaces = [];
+    let hasDetails = false;
 
     interfaces.forEach(iface => {
-        function hasGroup(iface) {
-            return ((iface.Device &&
-                     iface.Device.ActiveConnection &&
-                     iface.Device.ActiveConnection.Group &&
-                     iface.Device.ActiveConnection.Group.Members.length > 0) ||
-                    (iface.MainConnection &&
-                     iface.MainConnection.Groups.length > 0));
+        // Skip loopback
+        if (is_loopback(iface)) {
+            return;
         }
 
-        // Skip loopback
-        if (iface.Device && iface.Device.DeviceType == 'loopback')
-            return;
-
         // Skip members
-        if (hasGroup(iface))
+        if (has_group(iface)) {
             return;
+        }
 
         const dev = iface.Device;
-        const show_traffic = (dev && (dev.State == 100 || dev.State == 10) && dev.Carrier === true);
+        const show_traffic = (dev && (dev.State === 100 || dev.State === 10) && dev.Carrier === true);
 
         plot_ifaces.push(iface.Name);
         usage_monitor.add(iface.Name);
@@ -97,6 +79,32 @@ export const NetworkPage = ({ privileged, operationInProgress, usage_monitor, pl
         } else {
             row.columns.push({ title: device_state_text(dev), props: { colSpan: 2 } });
         }
+
+        // Details column: show type-specific information
+        let detailsColumn = null;
+        if (dev?.DeviceType === '802-11-wireless') {
+            const networkCount = dev.visibleSsids.length;
+            if (networkCount > 0 || dev.ActiveAccessPoint?.Ssid) {
+                hasDetails = true;
+                detailsColumn = (
+                    <Flex columnGap={{ default: 'columnGapSm' }}>
+                        {networkCount > 0 && (
+                            <FlexItem>
+                                <Label status="info">
+                                    {cockpit.format(cockpit.ngettext("$0 network", "$0 networks", networkCount), networkCount)}
+                                </Label>
+                            </FlexItem>
+                        )}
+                        {dev.ActiveAccessPoint?.Ssid && (
+                            <FlexItem>
+                                <Label status="success" icon={<ConnectedIcon />}>{dev.ActiveAccessPoint?.Ssid}</Label>
+                            </FlexItem>
+                        )}
+                    </Flex>
+                );
+            }
+        }
+        row.columns.push({ title: detailsColumn });
 
         if (!dev || is_managed(dev)) {
             managed.push(row);
@@ -138,26 +146,35 @@ export const NetworkPage = ({ privileged, operationInProgress, usage_monitor, pl
     const url = "/system/logs/#/?prio=debug&_SYSTEMD_UNIT=NetworkManager.service,firewalld.service";
     /* End of properties for the LogsPanel component */
 
+    const actions = privileged && (
+        <>
+            <NetworkAction buttonText={_("Add VPN")} type='wg' />
+            <NetworkAction buttonText={_("Add bond")} type='bond' />
+            <NetworkAction buttonText={_("Add team")} type='team' />
+            <NetworkAction buttonText={_("Add bridge")} type='bridge' />
+            <NetworkAction buttonText={_("Add VLAN")} type='vlan' />
+        </>
+    );
+
     return (
-        <Page data-test-wait={operationInProgress} id="networking">
-            <PageSection id="networking-graphs" className="networking-graphs" variant={PageSectionVariants.light}>
+        <Page data-test-wait={operationInProgress} id="networking" className="pf-m-no-sidebar">
+            <PageSection hasBodyWrapper={false} id="networking-graphs" className="networking-graphs">
                 <NetworkPlots plot_state={plot_state} />
             </PageSection>
-            <PageSection className="ct-pagesection-mobile">
+            <PageSection hasBodyWrapper={false}>
                 <Gallery hasGutter>
-                    {firewall.installed && <Card id="networking-firewall-summary">
-                        <CardHeader>
-                            <Flex alignItems={{ default: 'alignItemsCenter' }}>
-                                <CardTitle><Text component={TextVariants.h2}>{_("Firewall")}</Text></CardTitle>
-                                <FirewallSwitch firewall={firewall} />
-                            </Flex>
-                            <CardActions>
-                                <Button variant="secondary" id="networking-firewall-link"
+                    {firewall.installed && <Card isPlain id="networking-firewall-summary">
+                        <CardHeader actions={{
+                            actions: <Button variant="secondary" id="networking-firewall-link"
                                         component="a"
                                         onClick={() => cockpit.jump("/network/firewall", cockpit.transport.host)}>
-                                    {_("Edit rules and zones")}
-                                </Button>
-                            </CardActions>
+                                {_("Edit rules and zones")}
+                            </Button>,
+                        }}>
+                            <Flex gap={{ default: 'gapMd' }} alignItems={{ default: 'alignItemsCenter' }}>
+                                <CardTitle component="h2">{_("Firewall")}</CardTitle>
+                                <FirewallSwitch firewall={firewall} />
+                            </Flex>
                         </CardHeader>
                         <CardBody>
                             <Button variant="link"
@@ -168,38 +185,34 @@ export const NetworkPage = ({ privileged, operationInProgress, usage_monitor, pl
                             </Button>
                         </CardBody>
                     </Card>}
-                    <Card id="networking-interfaces">
-                        <CardHeader>
-                            <CardTitle><Text component={TextVariants.h2}>{_("Interfaces")}</Text></CardTitle>
-                            {privileged && <CardActions>
-                                <NetworkAction buttonText={_("Add bond")} type='bond' />
-                                <NetworkAction buttonText={_("Add team")} type='team' />
-                                <NetworkAction buttonText={_("Add bridge")} type='bridge' />
-                                <NetworkAction buttonText={_("Add VLAN")} type='vlan' />
-                            </CardActions>}
+                    <Card isPlain id="networking-interfaces">
+                        <CardHeader actions={{ actions }}>
+                            <CardTitle component="h2">{_("Interfaces")}</CardTitle>
                         </CardHeader>
                         <ListingTable aria-label={_("Managed interfaces")}
                                       variant='compact'
                                       columns={[
-                                          { title: _("Name"), header: true, props: { width: 25 } },
-                                          { title: _("IP address"), props: { width: 25 } },
-                                          { title: _("Sending"), props: { width: 25 } },
-                                          { title: _("Receiving"), props: { width: 25 } },
+                                          { title: _("Name"), header: true, props: { width: hasDetails ? 15 : 25 } },
+                                          { title: _("IP address"), props: { width: hasDetails ? 35 : 25 } },
+                                          { title: _("Sending"), props: { width: hasDetails ? 15 : 25 } },
+                                          { title: _("Receiving"), props: { width: hasDetails ? 15 : 25 } },
+                                          ...(hasDetails ? [{ title: _("Details"), props: { width: 20 } }] : []),
                                       ]}
                                       rows={managed} />
                     </Card>
                     {unmanaged.length > 0 &&
-                    <Card id="networking-unmanaged-interfaces">
+                    <Card isPlain id="networking-unmanaged-interfaces">
                         <CardHeader>
-                            <CardTitle><Text component={TextVariants.h2}>{_("Unmanaged interfaces")}</Text></CardTitle>
+                            <CardTitle component="h2">{_("Unmanaged interfaces")}</CardTitle>
                         </CardHeader>
                         <ListingTable aria-label={_("Unmanaged interfaces")}
                                       variant='compact'
                                       columns={[
-                                          { title: _("Name"), header: true, props: { width: 25 } },
-                                          { title: _("IP address"), props: { width: 25 } },
-                                          { title: _("Sending"), props: { width: 25 } },
-                                          { title: _("Receiving"), props: { width: 25 } },
+                                          { title: _("Name"), header: true, props: { width: hasDetails ? 15 : 25 } },
+                                          { title: _("IP address"), props: { width: hasDetails ? 35 : 25 } },
+                                          { title: _("Sending"), props: { width: hasDetails ? 15 : 25 } },
+                                          { title: _("Receiving"), props: { width: hasDetails ? 15 : 25 } },
+                                          ...(hasDetails ? [{ title: _("Details"), props: { width: 20 } }] : []),
                                       ]}
                                       rows={unmanaged} />
                     </Card>}

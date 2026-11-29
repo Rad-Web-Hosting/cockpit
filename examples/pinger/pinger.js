@@ -4,23 +4,24 @@ const result = document.getElementById("result");
 const button = document.getElementById("ping");
 
 function ping_run() {
+    /* global cockpit */
     cockpit.spawn(["ping", "-c", "4", address.value])
-        .stream(ping_output)
-        .then(ping_success)
-        .catch(ping_fail);
+            .stream(ping_output)
+            .then(ping_success)
+            .catch(ping_fail);
 
-    result.innerHTML = "";
-    output.innerHTML = "";
+    result.textContent = "";
+    output.textContent = "";
 }
 
 function ping_success() {
     result.style.color = "green";
-    result.innerHTML = "success";
+    result.textContent = "success";
 }
 
 function ping_fail() {
     result.style.color = "red";
-    result.innerHTML = "fail";
+    result.textContent = "fail";
 }
 
 function ping_output(data) {

@@ -1,31 +1,18 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2015 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 #include "config.h"
 
 #include "cockpitchannelresponse.h"
 
-#include "common/cockpitchannel.h"
-#include "common/cockpitflow.h"
-#include "common/cockpitwebinject.h"
-#include "common/cockpitwebserver.h"
-#include "common/cockpitwebresponse.h"
+#include "cockpitchannel.h"
+#include "common/cockpitconf.h"
+#include "cockpitflow.h"
+#include "cockpitwebinject.h"
+#include "cockpitwebserver.h"
+#include "cockpitwebresponse.h"
 
 #include <string.h>
 
@@ -82,22 +69,20 @@ cockpit_channel_inject_perform (CockpitChannelInject *inject,
                                 CockpitTransport *transport)
 {
   static const gchar *marker = "<head>";
-  CockpitWebFilter *filter;
-  CockpitCreds *creds;
-  gchar *prefixed_application = NULL;
-  const gchar *checksum;
-  GString *str;
-  GBytes *base;
+  g_autofree gchar *prefixed_application = NULL;
 
-  if (!inject->base_path)
+  const gchar *url_root = cockpit_web_response_get_url_root (response);
+
+  if (!url_root && !inject->base_path)
     return;
 
-  str = g_string_new ("");
-  creds = cockpit_web_service_get_creds (inject->service);
-  if (cockpit_web_response_get_url_root (response))
+  g_autoptr(GString) str = g_string_new ("");
+  CockpitCreds *creds = cockpit_web_service_get_creds (inject->service);
+  if (url_root)
     {
+      g_string_append_printf (str, "\n    <meta name=\"url-root\" content=\"%s\">", url_root);
       prefixed_application = g_strdup_printf ("%s/%s",
-                                              cockpit_web_response_get_url_root (response),
+                                              url_root,
                                               cockpit_creds_get_application (creds));
     }
   else
@@ -105,26 +90,32 @@ cockpit_channel_inject_perform (CockpitChannelInject *inject,
       prefixed_application = g_strdup_printf ("/%s", cockpit_creds_get_application (creds));
     }
 
-  checksum = cockpit_web_service_get_checksum (inject->service, inject->host);
-  if (checksum)
+  {
+    const gboolean allow_multihost = cockpit_conf_bool ("WebService", "AllowMultiHost",
+                                                        ALLOW_MULTIHOST_DEFAULT);
+    g_string_append_printf (str, "\n    <meta name=\"allow-multihost\" content=\"%s\">",
+                            allow_multihost ? "yes" : "no");
+  }
+
+  if (inject->base_path)
     {
-      g_string_printf (str, "\n    <base href=\"%s/$%s%s\">",
-                       prefixed_application,
-                       checksum, inject->base_path);
-    }
-  else
-    {
-      g_string_printf (str, "\n    <base href=\"%s/@%s%s\">",
-                       prefixed_application, inject->host, inject->base_path);
+      const gchar *checksum = cockpit_web_service_get_checksum (inject->service, inject->host);
+      if (checksum)
+        {
+          g_string_append_printf (str, "\n    <base href=\"%s/$%s%s\">",
+                                  prefixed_application,
+                                  checksum, inject->base_path);
+        }
+      else
+        {
+          g_string_append_printf (str, "\n    <base href=\"%s/@%s%s\">",
+                                  prefixed_application, inject->host, inject->base_path);
+        }
     }
 
-  base = g_string_free_to_bytes (str);
-  filter = cockpit_web_inject_new (marker, base, 1);
-  g_bytes_unref (base);
-
+  g_autoptr(GBytes) content = g_string_free_to_bytes (g_steal_pointer(&str));
+  g_autoptr(CockpitWebFilter) filter = cockpit_web_inject_new (marker, content, 1);
   cockpit_web_response_add_filter (response, filter);
-  g_object_unref (filter);
-  g_free (prefixed_application);
 }
 
 #define COCKPIT_TYPE_CHANNEL_RESPONSE  (cockpit_channel_response_get_type ())
@@ -157,7 +148,7 @@ G_DEFINE_TYPE (CockpitChannelResponse, cockpit_channel_response, COCKPIT_TYPE_CH
 static void
 cockpit_channel_response_init (CockpitChannelResponse *self)
 {
-  
+
 }
 
 static void
@@ -411,6 +402,15 @@ cockpit_channel_response_control (CockpitChannel *channel,
         }
     }
 
+  if (g_str_equal (command, "ready"))
+    {
+      gint64 content_length;
+      if (cockpit_json_get_int (options, "size-hint", -1, &content_length) && content_length != -1)
+        ensure_headers (self, 200, "OK", content_length);
+
+      return TRUE;
+    }
+
   if (g_str_equal (command, "done"))
     {
       ensure_headers (self, 200, "OK", 0);
@@ -571,7 +571,7 @@ cockpit_channel_response_serve (CockpitWebService *service,
 {
   CockpitChannelResponse *self = NULL;
   CockpitTransport *transport = NULL;
-  CockpitCacheType cache_type = COCKPIT_WEB_RESPONSE_CACHE_PRIVATE;
+  CockpitCacheType cache_type = COCKPIT_WEB_RESPONSE_CACHE;
   const gchar *injecting_base_path = NULL;
   const gchar *host = NULL;
   const gchar *pragma;
@@ -587,6 +587,7 @@ cockpit_channel_response_serve (CockpitWebService *service,
   gchar *channel = NULL;
   gpointer key;
   gpointer value;
+  gboolean allow_multihost;
 
   g_return_if_fail (COCKPIT_IS_WEB_SERVICE (service));
   g_return_if_fail (in_headers != NULL);
@@ -600,9 +601,17 @@ cockpit_channel_response_serve (CockpitWebService *service,
       goto out;
     }
 
+  allow_multihost = cockpit_conf_bool ("WebService", "AllowMultiHost", ALLOW_MULTIHOST_DEFAULT);
+  if (!allow_multihost && g_strcmp0 (host, "localhost") != 0)
+    {
+      cockpit_web_response_error (response, 403, NULL, NULL);
+      handled = TRUE;
+      goto out;
+    }
+
   if (quoted_etag)
     {
-      cache_type = COCKPIT_WEB_RESPONSE_CACHE_FOREVER;
+      cache_type = COCKPIT_WEB_RESPONSE_CACHE;
       pragma = g_hash_table_lookup (in_headers, "Pragma");
 
       if ((!pragma || !strstr (pragma, "no-cache")) &&
@@ -761,7 +770,11 @@ cockpit_channel_response_open (CockpitWebService *service,
   if (!content_type)
     {
       if (!cockpit_web_service_parse_binary (open, &data_type))
-        g_return_if_reached ();
+        {
+          cockpit_web_response_error (response, 400, NULL, "Bad channel request");
+          g_hash_table_unref (headers);
+          return;
+        }
       if (data_type == WEB_SOCKET_DATA_TEXT)
         content_type = "text/plain";
       else

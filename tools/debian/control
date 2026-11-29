@@ -2,30 +2,33 @@ Source: cockpit
 Section: admin
 Priority: optional
 Maintainer: Cockpit <cockpit@cockpit-project.org>
-Build-Depends: debhelper (>= 12),
-               dpkg-dev (>= 1.17.14),
-               gettext (>= 0.19.7),
-               libssh-dev (>= 0.8.5),
-               zlib1g-dev,
-               libkrb5-dev (>= 1.11),
-               libxslt1-dev,
-               libglib2.0-dev (>= 2.50),
-               libgnutls28-dev (>= 3.4.3) | gnutls-dev,
-               libsystemd-dev (>= 235),
-               libpolkit-agent-1-dev,
-               libpcp3-dev,
-               libjson-glib-dev,
-               libpam0g-dev,
-               libpcp-import1-dev,
-               libpcp-pmda3-dev,
-               systemd,
-               xsltproc,
-               xmlto,
-               docbook-xsl,
+Build-Depends: asciidoctor,
+               debhelper-compat (= 13),
+               dh-python,
+               gettext (>= 0.21),
                glib-networking,
-               openssh-client <!nocheck>,
+               libcrypt-dev,
+               libglib2.0-dev (>= 2.68),
+               libgnutls28-dev (>= 3.4.3) | gnutls-dev,
+               libjson-glib-dev,
+               libkrb5-dev (>= 1.11),
+               libpam0g-dev,
+               libpolkit-agent-1-dev,
+               libsystemd-dev (>= 235),
+               pkgconf,
                python3,
-Standards-Version: 4.6.0
+               python3-pip,
+               python3-setuptools,
+               python3-wheel,
+               systemd-dev | systemd (<< 253-2~),
+               zlib1g-dev,
+               openssh-client <!nocheck>,
+               procps <!nocheck>,
+               python3-pytest-asyncio <!nocheck>,
+               python3-pytest-timeout <!nocheck>,
+Build-Depends-Indep: esbuild,
+                     nodejs,
+Standards-Version: 4.7.4
 Homepage: https://cockpit-project.org/
 Vcs-Git: https://salsa.debian.org/utopia-team/cockpit.git
 Vcs-Browser: https://salsa.debian.org/utopia-team/cockpit
@@ -42,7 +45,6 @@ Recommends: cockpit-storaged (>= ${source:Version}),
             cockpit-networkmanager (>= ${source:Version}),
             cockpit-packagekit (>= ${source:Version}),
 Suggests: cockpit-doc (>= ${source:Version}),
-          cockpit-pcp (>= ${source:Version}),
           cockpit-sosreport (>= ${source:Version}),
           xdg-utils,
 Description: Web Console for Linux servers
@@ -53,13 +55,14 @@ Description: Web Console for Linux servers
  troubleshooting, interactive command-line sessions, and more.
 
 Package: cockpit-bridge
-Architecture: any
+Architecture: all
 Depends: ${misc:Depends},
-         ${shlibs:Depends},
-         glib-networking
-Provides: cockpit-ssh
-Breaks: cockpit-ws (<< 181.x),
-Replaces: cockpit-dashboard (<< 170.x), cockpit-ws (<< 181.x)
+         ${python3:Depends},
+Recommends: openssh-client
+Replaces: cockpit-pcp (<< 236)
+Provides: cockpit-pcp
+Conflicts: cockpit-pcp
+Suggests: python3-pcp
 Description: Cockpit bridge server-side component
  The Cockpit bridge component installed server side and runs commands on
  the system on behalf of the web based user interface.
@@ -82,36 +85,36 @@ Depends: ${misc:Depends},
          network-manager (>= 1.6)
 Description: Cockpit user interface for networking
  The Cockpit components for interacting with networking configuration.
-
-Package: cockpit-pcp
-Architecture: any
-Depends: ${misc:Depends},
-         ${shlibs:Depends},
-         cockpit-bridge (>= ${source:Version}),
-         pcp
-Description: Cockpit PCP integration
- Cockpit support for reading PCP metrics and loading PCP archives.
+ Incompatible with systemd-networkd/ifupdown defined networks.
 
 Package: cockpit-packagekit
 Architecture: all
 Multi-Arch: foreign
 Depends: ${misc:Depends},
          cockpit-bridge (>= ${source:Version}),
-         packagekit
-Description: Cockpit user interface for packages
- The Cockpit component for installing packages, via PackageKit.
+         packagekit,
+         python3,
+Description: Cockpit user interface for apps and package updates
+ The Cockpit components installing OS updates and Cockpit add-ons,
+ via PackageKit.
 
 Package: cockpit-storaged
 Architecture: all
 Multi-Arch: foreign
 Depends: ${misc:Depends},
-         udisks2 (>= 2.7),
-         libblockdev-mdraid2,
+         udisks2 (>= 2.9),
+         udisks2 (>= 2.10) | libblockdev-mdraid2,
          cockpit-bridge (>= ${source:Version}),
          python3,
          python3-dbus
+Suggests: udisks2-btrfs,
+          udisks2-lvm2,
+          mdadm,
 Description: Cockpit user interface for storage
  The Cockpit components for interacting with storage.
+ .
+ Install udisks2-lvm2 or udisks2-btrfs if you have LVM/btrfs devices and want
+ to manage them with Cockpit.
 
 Package: cockpit-system
 Architecture: all
@@ -120,55 +123,45 @@ Depends: ${misc:Depends},
          cockpit-bridge (>= ${source:Version}),
          libpwquality-tools,
          openssl,
-Recommends: sudo | policykit-1
+# policykit-1 was split into multiple packages; keep old name for Debian 11 and Ubuntu
+Recommends: sudo | pkexec | policykit-1
 Provides: cockpit-shell,
           cockpit-systemd,
           cockpit-tuned,
           cockpit-users
-Conflicts: cockpit-shell
-Breaks: cockpit-dashboard
-Replaces: cockpit-shell, cockpit-dashboard
+Suggests: lastlog2
 Description: Cockpit admin interface for a system
  Cockpit admin interface package for configuring and
  troubleshooting a system.
-
-Package: cockpit-tests
-Architecture: any
-Multi-Arch: foreign
-Depends: ${misc:Depends},
-         ${shlibs:Depends},
-         cockpit-system (>= ${source:Version}),
-         openssh-client
-Conflicts: cockpit-test-assets
-Replaces: cockpit-test-assets
-Provides: cockpit-test-assets
-Description: Tests for Cockpit
- This package contains tests and files used while testing Cockpit.
- These files are not required for running Cockpit.
 
 Package: cockpit-ws
 Architecture: any
 Depends: ${misc:Depends},
          ${shlibs:Depends},
-         glib-networking,
-         adduser,
          openssl,
-         systemd (>= 235),
-Suggests: sssd-dbus,
+         libnss-systemd,
+Suggests: sssd-dbus (>= 2.6.2),
          python3,
+Conflicts: cockpit-tests
+Replaces: cockpit-tests (<< 331)
 Description: Cockpit Web Service
  The Cockpit Web Service listens on the network, and authenticates
  users.
  .
  Install sssd-dbus for supporting client certificate/smart card authentication
  via sssd/FreeIPA.
+ .
+ Install python3 for running cockpit-desktop. That presents Cockpit in a
+ WebKit view or a web browser without having to run cockpit.service. That
+ feature additionally needs either gir1.2-webkit2-* or a web browser
+ installed.
 
 Package: cockpit-sosreport
 Architecture: all
 Multi-Arch: foreign
 Depends: ${misc:Depends},
          cockpit-bridge (>= ${source:Version}),
-         sosreport
+         sos | sosreport
 Description: Cockpit user interface for diagnostic reports
  The Cockpit component for creating diagnostic reports with the
  sosreport tool.

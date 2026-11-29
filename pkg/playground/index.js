@@ -1,5 +1,7 @@
-import '../lib/patternfly/patternfly-4-cockpit.scss';
+// SPDX-License-Identifier: LGPL-2.1-or-later
+import '../lib/patternfly/patternfly-6-cockpit.scss';
 import "../../node_modules/@patternfly/patternfly/components/Button/button.css";
+import 'cockpit-dark-theme'; // once per page
 import cockpit from "cockpit";
 import { page_status } from "notifications";
 
@@ -11,6 +13,7 @@ function id(sel) {
 
 function init() {
     const entries = cockpit.manifests.playground.playground;
+    cockpit.assert(typeof entries === "object", "Invalid playground manifest");
     const nav = id("nav");
 
     for (const p in entries) {

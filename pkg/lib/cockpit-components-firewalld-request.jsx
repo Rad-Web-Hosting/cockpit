@@ -1,38 +1,22 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2021 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 import React, { useState } from 'react';
-import {
-    Alert, AlertActionCloseButton, AlertActionLink,
-    Button,
-    Select, SelectOption,
-    Toolbar, ToolbarItem, ToolbarContent, ToolbarGroup,
-    PageSection
-} from '@patternfly/react-core';
+import { Alert, AlertActionCloseButton, AlertActionLink } from "@patternfly/react-core/dist/esm/components/Alert/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { Toolbar, ToolbarContent, ToolbarGroup, ToolbarItem } from "@patternfly/react-core/dist/esm/components/Toolbar/index.js";
+import { PageSection } from "@patternfly/react-core/dist/esm/components/Page/index.js";
+
+import { SimpleSelect } from "cockpit-components-simple-select";
 
 import cockpit from 'cockpit';
-import './cockpit-components-firewalld-request.scss';
 
 const _ = cockpit.gettext;
 const firewalld = cockpit.dbus('org.fedoraproject.FirewallD1', { superuser: "try" });
 
 function debug() {
-    if (window.debugging == "all" || window.debugging == "firewall")
+    if (window.debugging === "all" || window.debugging?.includes("firewall"))
         console.debug.apply(console, arguments);
 }
 
@@ -45,12 +29,11 @@ function debug() {
  * Properties:
  *   - service (string, required): firewalld service name
  *   - title (string, required): Human readable/translated alert title
- *   - pageSection (bool, optional, default false): Render the alert inside a <PageSection className="ct-pagesection-mobile">
+ *   - pageSection (bool, optional, default false): Render the alert inside a <PageSection>
  */
 export const FirewalldRequest = ({ service, title, pageSection }) => {
     const [zones, setZones] = useState(null);
     const [selectedZone, setSelectedZone] = useState(null);
-    const [zoneSelectorOpened, setZoneSelectorOpened] = useState(false);
     const [enabledAnywhere, setEnabledAnywhere] = useState(null);
     const [enableError, setEnableError] = useState(null);
     debug("FirewalldRequest", service, "zones", JSON.stringify(zones), "selected zone", selectedZone, "enabledAnywhere", enabledAnywhere);
@@ -63,10 +46,9 @@ export const FirewalldRequest = ({ service, title, pageSection }) => {
         firewalld.call("/org/fedoraproject/FirewallD1", "org.fedoraproject.FirewallD1.zone", "getActiveZones")
                 .then(([info]) => {
                     const names = Object.keys(info);
-                    // TODO: superseded by org.fedoraproject.FirewallD1.zone.getZoneSettings2, but not available on Ubuntu 20.04 yet
-                    Promise.all(names.map(name => firewalld.call("/org/fedoraproject/FirewallD1", "org.fedoraproject.FirewallD1", "getZoneSettings", [name])))
+                    Promise.all(names.map(name => firewalld.call("/org/fedoraproject/FirewallD1", "org.fedoraproject.FirewallD1.zone", "getZoneSettings2", [name])))
                             .then(zoneInfos => {
-                                setEnabledAnywhere(!!zoneInfos.find(zoneInfo => zoneInfo[0][5].indexOf(service) >= 0));
+                                setEnabledAnywhere(!!zoneInfos.find(zoneInfo => ((zoneInfo[0].services || {}).v || []).indexOf(service) >= 0));
                                 setZones(names);
                             })
                             .catch(ex => {
@@ -128,21 +110,20 @@ export const FirewalldRequest = ({ service, title, pageSection }) => {
         return null;
     } else {
         alert = (
-            <Alert isInline variant="info" title={title} className="pf-u-box-shadow-sm">
-                <Toolbar className="ct-alert-toolbar">
+            <Alert id="firewalld-request-alert" isInline variant="info" title={title} className="pf-v6-u-box-shadow-sm">
+                <Toolbar>
                     <ToolbarContent>
-                        <ToolbarGroup spaceItems={{ default: "spaceItemsMd" }}>
+                        <ToolbarGroup>
                             <ToolbarItem variant="label">{ _("Zone") }</ToolbarItem>
                             <ToolbarItem>
-                                <Select
-                                    aria-label={_("Zone")}
-                                    onToggle={isOpen => setZoneSelectorOpened(isOpen)}
-                                    isOpen={zoneSelectorOpened}
-                                    onSelect={ (e, sel) => { setSelectedZone(sel); setZoneSelectorOpened(false) } }
-                                    selections={selectedZone}
-                                    toggleId={"firewalld-request-" + service}>
-                                    { zones.map(zone => <SelectOption key={zone} value={zone}>{zone}</SelectOption>) }
-                                </Select>
+                                <SimpleSelect
+                                    onSelect={setSelectedZone}
+                                    selected={selectedZone}
+                                    options={zones.map(zone => ({ value: zone, content: zone }))}
+                                    toggleProps={{
+                                        id: "firewalld-request-" + service,
+                                        "aria-label": _("Zone"),
+                                    }} />
                             </ToolbarItem>
 
                             <ToolbarItem>
@@ -164,7 +145,7 @@ export const FirewalldRequest = ({ service, title, pageSection }) => {
     }
 
     if (pageSection)
-        return <PageSection className="ct-no-bottom-padding ct-pagesection-mobile">{alert}</PageSection>;
+        return <PageSection hasBodyWrapper={false} className="ct-no-bottom-padding">{alert}</PageSection>;
     else
         return alert;
 };

@@ -1,50 +1,35 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2015 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
-
-import parent
-from storagelib import *
-from testlib import *
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
 
-class TestStorageFormat(StorageCase):
+import storagelib
+import testlib
+
+
+@testlib.nondestructive
+class TestStorageFormat(storagelib.StorageCase):
 
     def testFormatTooSmall(self):
-        m = self.machine
         b = self.browser
 
         self.login_and_go("/storage")
 
         # Try to format a disk that is too small for XFS.
 
-        m.add_disk("5M", serial="DISK1")
-        b.wait_in_text("#drives", "DISK1")
-        b.click('#drives .sidepanel-row:contains("DISK1")')
-        b.wait_visible('#storage-detail')
+        disk = self.add_ram_disk(size=5)
+        self.click_card_row("Storage", name=disk)
 
-        self.content_row_action(1, "Format")
+        self.click_card_dropdown("Unformatted data", "Format")
         self.dialog_wait_open()
         self.dialog_set_val("type", "xfs")
-        self.dialog_set_val("mount_point", "/foo")
-        self.dialog_set_val("mount_options.auto", False)
-        self.dialog_apply()
+        self.dialog_set_val("mount_point", f"{self.mnt_dir}/foo")
+        self.dialog_apply_secondary()
 
-        b.wait_in_text("#dialog", "Error creating file system")
+        b.wait_in_text("#dialog", "Error creating")
+        b.wait_in_text("#dialog", "too small")
 
     def testFormatTypes(self):
         m = self.machine
@@ -52,36 +37,33 @@ class TestStorageFormat(StorageCase):
 
         self.login_and_go("/storage")
 
-        m.add_disk("50M", serial="DISK1")
-        b.wait_in_text("#drives", "DISK1")
-        b.click('#drives .sidepanel-row:contains("DISK1")')
-        b.wait_visible('#storage-detail')
+        disk = self.add_loopback_disk(size=320)  # xfs minimum size is ~300MB
+        self.click_card_row("Storage", name=disk)
 
-        def check_type(type, label_limit, head_action=False):
-            if head_action:
-                self.content_row_action(1, "Format")
-            else:
-                self.content_dropdown_action(1, "Format")
+        def check_type(fstype, label_limit):
+            self.click_card_dropdown("Unformatted data", "Format")
             self.dialog_wait_open()
-            self.dialog_set_val("type", type)
-            self.dialog_set_val("mount_point", "/foo")
-            self.dialog_set_val("mount_options.auto", False)
+            self.dialog_set_val("type", fstype)
+            self.dialog_set_val("mount_point", f"{self.mnt_dir}/foo")
             self.dialog_set_val("name", "X" * (label_limit + 1))
-            self.dialog_apply()
+            self.dialog_apply_secondary()
             self.dialog_wait_error("name", "Name cannot be longer than %d characters" % label_limit)
             self.dialog_set_val("name", "X" * label_limit)
-            self.dialog_apply()
+            self.dialog_apply_secondary()
             self.dialog_wait_close()
-            self.content_row_wait_in_col(1, 2, type + " filesystem")
+            b.wait_visible(self.card(fstype + " filesystem"))
+            self.click_card_dropdown(fstype + " filesystem", "Format")
+            self.dialog({"type": "empty"})
+            b.wait_visible(self.card("Unformatted data"))
 
-        def check_unsupported_type(type):
-            self.content_dropdown_action(1, "Format")
+        def check_unsupported_type(fstype):
+            self.click_card_dropdown("Unformatted data", "Format")
             self.dialog_wait_open()
-            b.wait_not_present(f'#dialog li[value={type}]')
+            b.wait_not_present(f'#dialog li[value={fstype}]')
             self.dialog_cancel()
             self.dialog_wait_close()
 
-        check_type("xfs", 12, head_action=True)
+        check_type("xfs", 12)
         check_type("ext4", 16)
         check_type("vfat", 11)
 
@@ -90,40 +72,111 @@ class TestStorageFormat(StorageCase):
         else:
             check_type("ntfs", 128)
 
+        # Format without mount point
+        self.click_card_dropdown("Unformatted data", "Format")
+        self.dialog_wait_open()
+        self.dialog_set_val("type", "xfs")
+        self.dialog_apply_secondary()
+        self.dialog_wait_close()
+
+        # Verify button text is 'Format' when no filesystem is selected
+        self.click_card_dropdown("xfs filesystem", "Format")
+        self.dialog_wait_open()
+        self.dialog_set_val("type", "empty")
+        b.wait_text("#dialog .apply", "Format")
+
     def testFormatCancel(self):
         m = self.machine
         b = self.browser
 
         self.login_and_go("/storage")
-        b.wait_in_text("#drives", "VirtIO")
 
         # Make a super slow block device so that we have enough
-        # chances to cancel the Format.
+        # chances to cancel the operation
 
         disk = self.add_ram_disk()
-        m.execute(f"""disk={disk}; echo "0 `blockdev --getsz $disk` delay $disk 0 500" | dmsetup create superslow""")
-        b.click("#others .sidepanel-row:contains('/dev/mapper/superslow')")
-        b.wait_visible('#storage-detail')
+        blocks = int(m.execute(f"blockdev --getsz {disk}"))
 
-        self.content_row_action(1, "Format")
+        m.execute(f"echo '0 {blocks} delay {disk} 0 500' | dmsetup create superslow")
+        self.click_card_row("Storage", name="/dev/mapper/superslow")
+
+        # Put a signature near the end
+        sigoff = (blocks - 1) * 512
+        m.execute(f"echo hello | dd if=/dev/stdin of=/dev/mapper/superslow bs=1 count=5 seek={sigoff}")
+
+        self.click_card_dropdown("Unformatted data", "Format")
         self.dialog_wait_open()
-        self.dialog_set_val("mount_point", "/foo")
+        self.dialog_set_val("erase.on", val=True)
+        self.dialog_set_val("mount_point", f"{self.mnt_dir}/foo")
         self.dialog_apply()
-        b.wait_in_text("footer", "Creating filesystem on /dev/mapper/superslow")
+        with b.wait_timeout(60):
+            b.wait_in_text("footer", "Erasing /dev/mapper/superslow")
         self.dialog_cancel()
         self.dialog_wait_close()
-        self.content_row_wait_in_col(1, 2, "Unrecognized data")
 
-        self.content_row_action(1, "Format")
-        self.dialog_wait_open()
-        self.dialog_set_val("erase.on", True)
-        self.dialog_set_val("mount_point", "/foo")
-        self.dialog_apply()
-        b.wait_in_text("footer", "Erasing /dev/mapper/superslow")
-        self.dialog_cancel()
-        self.dialog_wait_close()
-        self.content_row_wait_in_col(1, 2, "Unrecognized data")
+        # The signature should still be there
+        sig = m.execute(f"dd if=/dev/mapper/superslow of=/dev/stdout bs=1 count=5 skip={sigoff}")
+        self.assertEqual(sig, 'hello')
+
+    def testAtBoot(self):
+        m = self.machine
+        b = self.browser
+
+        self.login_and_go("/storage")
+
+        disk = self.add_ram_disk()
+        self.click_card_row("Storage", name=disk)
+
+        def format_partition(expected_at_boot, at_boot, keep, first=False):
+            self.click_card_dropdown("Unformatted data" if first else "ext4 filesystem", "Format")
+            self.dialog_wait_open()
+            self.dialog_wait_val("at_boot", expected_at_boot)
+            self.dialog_set_val("type", "ext4")
+            self.dialog_set_val("mount_point", f"{self.mnt_dir}/foo")
+            self.dialog_set_val("at_boot", at_boot)
+            if keep:
+                self.dialog_set_val("crypto", " keep")
+            else:
+                self.dialog_set_val("crypto", "luks1")
+                self.dialog_set_val("passphrase", "foobarfoo")
+                self.dialog_set_val("passphrase2", "foobarfoo")
+            self.dialog_apply()
+            self.dialog_wait_close()
+
+        format_partition("nofail", "local", keep=False, first=True)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "stop boot on failure")
+        self.assertNotIn("noauto", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+
+        format_partition("local", "nofail", keep=True)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "ignore failure")
+        self.assertIn("nofail", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+        self.assert_in_configuration(disk, "crypttab", "options", "nofail")
+
+        format_partition("nofail", "netdev", keep=True)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "after network")
+        self.assertIn("_netdev", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+        self.assert_in_configuration(disk, "crypttab", "options", "_netdev")
+
+        format_partition("netdev", "never", keep=True)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "never mount")
+        self.assertIn("x-cockpit-never-auto", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+        self.assert_in_configuration(disk, "crypttab", "options", "noauto")
+
+        format_partition("never", "nofail", keep=False)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "ignore failure")
+        self.assertIn("nofail", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+        self.assert_in_configuration(disk, "crypttab", "options", "nofail")
+
+        format_partition("nofail", "netdev", keep=False)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "after network")
+        self.assertIn("_netdev", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+        self.assert_in_configuration(disk, "crypttab", "options", "_netdev")
+
+        format_partition("netdev", "never", keep=False)
+        b.wait_in_text(self.card_desc("ext4 filesystem", "Mount point"), "never mount")
+        self.assertIn("x-cockpit-never-auto", m.execute(f"findmnt --fstab -n -o OPTIONS {self.mnt_dir}/foo"))
+        self.assert_in_configuration(disk, "crypttab", "options", "noauto")
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

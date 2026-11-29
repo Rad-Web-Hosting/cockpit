@@ -1,33 +1,17 @@
 /*
-
- * This file is part of Cockpit.
- *
  * Copyright (C) 2021 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import React, { useState, useContext } from 'react';
 import cockpit from 'cockpit';
-import {
-    FormGroup,
-    FormSelect, FormSelectOption,
-    TextInput,
-} from '@patternfly/react-core';
+import { FormGroup } from "@patternfly/react-core/dist/esm/components/Form/index.js";
+import { FormSelect, FormSelectOption } from "@patternfly/react-core/dist/esm/components/FormSelect/index.js";
+import { TextInput } from "@patternfly/react-core/dist/esm/components/TextInput/index.js";
 
-import { MemberInterfaceChoices, NetworkModal, Name, dialogApply } from './dialogs-common.jsx';
+import { MemberInterfaceChoices, NetworkModal, Name, dialogSave } from './dialogs-common.jsx';
 import { ModelContext } from './model-context.jsx';
+import { useDialogs } from "dialogs.jsx";
 
 import { v4 as uuidv4 } from 'uuid';
 import {
@@ -59,7 +43,8 @@ export const team_watch_choices =
         { choice: 'nsna-ping', title: _("NSNA ping") }
     ];
 
-export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
+export const TeamDialog = ({ connection, dev, settings }) => {
+    const Dialogs = useDialogs();
     const idPrefix = "network-team-settings";
     const model = useContext(ModelContext);
     const config = settings.team.config || {};
@@ -111,11 +96,11 @@ export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
                     ...settings.team.config,
                     link_watch: {
                         name: linkWatch,
-                        ...(linkWatch == 'ethtool' && {
+                        ...(linkWatch === 'ethtool' && {
                             delay_up: linkUpDelay,
                             delay_down: linkDownDelay,
                         }),
-                        ...(linkWatch != 'ethtool' && {
+                        ...(linkWatch !== 'ethtool' && {
                             interval: pingInterval,
                             target_host: pingTarget,
                         }),
@@ -123,13 +108,13 @@ export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
                     runner: {
                         ...config.runner,
                         name: runner,
-                        ...((runner == "loadbalance" || runner == "lacp") && { tx_balancer: balancer == 'none' ? {} : balancer })
+                        ...((runner === "loadbalance" || runner === "lacp") && { tx_balancer: balancer === 'none' ? {} : balancer })
                     }
                 }
             }
         });
 
-        dialogApply({
+        dialogSave({
             model,
             dev,
             connection,
@@ -137,12 +122,12 @@ export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
             membersInit: memberChoicesInit,
             settings: createSettingsObj(),
             setDialogError,
-            setIsOpen,
+            onClose: Dialogs.close,
         });
 
         // Prevent dialog from closing because of <form> onsubmit event
-        if (event)
-            event.preventDefault();
+        if (ev)
+            ev.preventDefault();
 
         return false;
     };
@@ -151,8 +136,8 @@ export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
         <NetworkModal dialogError={dialogError}
                       idPrefix={idPrefix}
                       onSubmit={onSubmit}
-                      setIsOpen={setIsOpen}
-                      title={_("Team settings")}
+                      title={!connection ? _("Add team") : _("Edit team settings")}
+                      isCreateDialog={!connection}
         >
             <>
                 <Name idPrefix={idPrefix} iface={iface} setIface={setIface} />
@@ -160,19 +145,19 @@ export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
                     <MemberInterfaceChoices idPrefix={idPrefix} memberChoices={memberChoices} setMemberChoices={setMemberChoices} model={model} group={connection} />
                 </FormGroup>
                 <FormGroup fieldId={idPrefix + "-runner-select"} label={_("Runner")}>
-                    <FormSelect id={idPrefix + "-runner-select"} onChange={setRunner}
+                    <FormSelect id={idPrefix + "-runner-select"} onChange={(_, val) => setRunner(val)}
                                 value={runner}>
                         {team_runner_choices.map(choice => <FormSelectOption value={choice.choice} label={choice.title} key={choice.choice} />)}
                     </FormSelect>
                 </FormGroup>
-                {(runner == "loadbalance" || runner == "lacp") && <FormGroup fieldId={idPrefix + "-balancer-select"} label={_("Balancer")}>
-                    <FormSelect id={idPrefix + "-balancer-select"} onChange={setBalancer}
+                {(runner === "loadbalance" || runner === "lacp") && <FormGroup fieldId={idPrefix + "-balancer-select"} label={_("Balancer")}>
+                    <FormSelect id={idPrefix + "-balancer-select"} onChange={(_, val) => setBalancer(val)}
                                 value={balancer}>
                         {team_balancer_choices.map(choice => <FormSelectOption value={choice.choice} label={choice.title} key={choice.choice} />)}
                     </FormSelect>
                 </FormGroup>}
-                {runner == "active-backup" && <FormGroup fieldId={idPrefix + "-primary-select"} label={_("Primary")}>
-                    <FormSelect id={idPrefix + "-primary-select"} onChange={setPrimary}
+                {runner === "activebackup" && <FormGroup fieldId={idPrefix + "-primary-select"} label={_("Primary")}>
+                    <FormSelect id={idPrefix + "-primary-select"} onChange={(_, val) => setPrimary(val)}
                                 value={primary}>
                         <>
                             <FormSelectOption key='-' value={null} label='-' />
@@ -183,25 +168,25 @@ export const TeamDialog = ({ connection, dev, setIsOpen, settings }) => {
                     </FormSelect>
                 </FormGroup>}
                 <FormGroup fieldId={idPrefix + "-link-watch-select"} label={_("Link watch")}>
-                    <FormSelect id={idPrefix + "-link-watch-select"} onChange={setLinkWatch}
+                    <FormSelect id={idPrefix + "-link-watch-select"} onChange={(_, val) => setLinkWatch(val)}
                                 value={linkWatch}>
                         {team_watch_choices.map(choice => <FormSelectOption value={choice.choice} label={choice.title} key={choice.choice} />)}
                     </FormSelect>
                 </FormGroup>
-                {linkWatch == 'ethtool' && <>
+                {linkWatch === 'ethtool' && <>
                     <FormGroup fieldId={idPrefix + "-link-up-delay-input"} label={_("Link up delay")}>
-                        <TextInput id={idPrefix + "-link-up-delay-input"} className="network-number-field" value={linkUpDelay} onChange={setLinkUpDelay} />
+                        <TextInput id={idPrefix + "-link-up-delay-input"} className="network-number-field" value={linkUpDelay} onChange={(_event, value) => setLinkUpDelay(value)} />
                     </FormGroup>
                     <FormGroup fieldId={idPrefix + "-link-down-delay-input"} label={_("Link down delay")}>
-                        <TextInput id={idPrefix + "-link-down-delay-input"} className="network-number-field" value={linkDownDelay} onChange={setLinkDownDelay} />
+                        <TextInput id={idPrefix + "-link-down-delay-input"} className="network-number-field" value={linkDownDelay} onChange={(_event, value) => setLinkDownDelay(value)} />
                     </FormGroup>
                 </>}
-                {linkWatch != 'ethtool' && <>
+                {linkWatch !== 'ethtool' && <>
                     <FormGroup fieldId={idPrefix + "-ping-interval-input"} label={_("Ping interval")}>
-                        <TextInput id={idPrefix + "-ping-interval-input"} className="network-number-field" value={pingInterval} onChange={setPingInterval} />
+                        <TextInput id={idPrefix + "-ping-interval-input"} className="network-number-field" value={pingInterval} onChange={(_event, value) => setPingInterval(value)} />
                     </FormGroup>
                     <FormGroup fieldId={idPrefix + "-ping-target-input"} label={_("Ping target")}>
-                        <TextInput id={idPrefix + "-ping-target-input"} value={pingTarget} onChange={setPingTarget} />
+                        <TextInput id={idPrefix + "-ping-target-input"} value={pingTarget} onChange={(_event, value) => setPingTarget(value)} />
                     </FormGroup>
                 </>}
             </>

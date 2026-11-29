@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 
-import '../lib/patternfly/patternfly-4-cockpit.scss';
+import '../lib/patternfly/patternfly-6-cockpit.scss';
 import "../../node_modules/@patternfly/patternfly/components/Button/button.css";
 import "../../node_modules/@patternfly/patternfly/components/Page/page.css";
+import "./speed.css";
 
 let channel = null;
 let websocket = null;
@@ -15,10 +17,10 @@ let close_problem;
 function update() {
     const element = document.getElementById("speed");
     if (channel || websocket) {
-        element.innerHTML = cockpit.format_bytes_per_sec((total * 1000) / (Date.now() - start));
+        element.textContent = cockpit.format_bytes_per_sec((total * 1000) / (Date.now() - start));
         console.log(total);
     } else {
-        element.innerHTML = "";
+        element.textContent = "";
     }
 
     const memory = document.getElementById("memory");
@@ -27,11 +29,11 @@ function update() {
         proc = cockpit.script("echo $PPID && cat /proc/$PPID/statm");
         proc.then(function(data) {
             const parts = data.split("\n");
-            pid.innerHTML = parts[0];
-            memory.innerHTML = parts[1];
+            pid.textContent = parts[0];
+            memory.textContent = parts[1];
             proc = null;
         }, function(ex) {
-            memory.innerHTML = String(ex);
+            memory.textContent = String(ex);
             proc = null;
         });
     }
@@ -40,7 +42,7 @@ function update() {
 function echo(ev) {
     stop();
 
-    const sideband = ev.target.id == "echo-sideband";
+    const sideband = ev.target.id === "echo-sideband";
 
     function generate(length, binary) {
         if (binary)
@@ -121,7 +123,7 @@ function echo(ev) {
 function read(ev) {
     stop();
 
-    const sideband = ev.target.id == "read-sideband";
+    const sideband = ev.target.id === "read-sideband";
     const path = document.getElementById("read-path");
 
     const options = {
@@ -175,12 +177,11 @@ function download(ev) {
 
     /* Allow use of HTTP URLs */
     if (path.value.indexOf("http") === 0) {
-        const anchor = document.createElement("a");
-        anchor.href = path.value;
+        const url = new URL(path.value);
         options.payload = "http-stream2";
-        options.address = anchor.hostname;
-        options.port = parseInt(anchor.port, 10);
-        options.path = anchor.pathname;
+        options.address = url.hostname;
+        options.port = parseInt(url.port, 10);
+        options.path = url.pathname;
         options.method = "GET";
     } else {
         options.payload = "fsread1";
@@ -200,7 +201,7 @@ function download(ev) {
 function spawn() {
     stop();
 
-    document.getElementById("spawn-result").innerHTML = "Running...";
+    document.getElementById("spawn-result").textContent = "Running...";
     const command = document.getElementById("spawn-command").value;
 
     start = Date.now();
@@ -212,18 +213,43 @@ function spawn() {
     channel.stream(data => {
         console.log("spawn: stream block length", data.length);
         total += data.length;
-        document.getElementById("spawn-output").innerHTML = data;
+        document.getElementById("spawn-output").textContent = data;
     });
     channel.then(() => {
         console.log("spawn: command finished successfully");
         stop();
-        document.getElementById("spawn-result").innerHTML = "success";
+        document.getElementById("spawn-result").textContent = "success";
     });
     channel.catch(ex => {
         console.log("spawn: command failed", JSON.stringify(ex));
         stop();
-        document.getElementById("spawn-result").innerHTML = `failed with exit code ${ex.exit_status}: ${ex.message}`;
+        document.getElementById("spawn-result").textContent = `failed with exit code ${ex.exit_status}: ${ex.message}`;
     });
+}
+
+function spawn_input() {
+    stop();
+
+    const el_result = document.getElementById("spawn-input-result");
+    el_result.textContent = "Running...";
+
+    start = Date.now();
+    total = 0;
+    channel = cockpit.spawn(["dd", "of=/tmp/spawninput"], { err: "message" });
+    const chunk = 'a'.repeat(65536);
+    for (let i = 0; i < 1000; i++) {
+        channel.input(chunk, true);
+        total += chunk.length;
+    }
+    channel.input(); // send EOF
+    channel
+            .then(() => {
+                el_result.textContent = "success";
+            })
+            .catch(ex => {
+                el_result.textContent = `failed with exit code ${ex.exit_status}: ${ex.message}`;
+            })
+            .finally(stop);
 }
 
 function stop() {
@@ -249,6 +275,7 @@ cockpit.transport.wait(function() {
     document.getElementById("read-sideband").addEventListener("click", read);
     document.getElementById("download-external").addEventListener("click", download);
     document.getElementById("spawn").addEventListener("click", spawn);
+    document.getElementById("spawn-input").addEventListener("click", spawn_input);
     document.getElementById("stop").addEventListener("click", stop);
     window.setInterval(update, 500);
     document.body.removeAttribute("hidden");

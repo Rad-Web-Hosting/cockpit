@@ -1,27 +1,22 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
 import os
 
-import parent
-from testlib import *
-from fmf_metadata import FMF
+import testlib
+
+EXAMPLES_DIR = os.path.join(os.path.dirname(testlib.TEST_DIR), "examples")
 
 
-EXAMPLES_DIR = os.path.join(os.path.dirname(TEST_DIR), "examples")
-
-
-@FMF.tag("example")
-@FMF.link("https://bugzilla.redhat.com/show_bug.cgi?id=1")
-@skipDistroPackage()
-class TestPinger(MachineCase):
+@testlib.skipBeiboot("no local overrides/config in beiboot mode")
+@testlib.nondestructive
+class TestPinger(testlib.MachineCase):
 
     def setUp(self):
         super().setUp()
+        self.restore_dir("/home/admin")
         self.machine.execute("mkdir -p ~admin/.local/share/cockpit")
-        self.machine.upload([os.path.join(EXAMPLES_DIR, "pinger")], "~admin/.local/share/cockpit/")
+        self.machine.upload([os.path.join(EXAMPLES_DIR, "pinger")], "/home/admin/.local/share/cockpit/")
 
-    @FMF.summary("This basic test: pinger")
-    @FMF.link("https://github.com/cockpit-project/cockpit/issues/2", "https://github.com/cockpit-project/cockpit/issues/3")
     def testBasic(self):
         b = self.browser
 
@@ -31,7 +26,6 @@ class TestPinger(MachineCase):
         b.wait_in_text("#result", "success")
         b.wait_in_text("#output", "--- 127.0.0.1 ping statistics")
 
-    @FMF.tag("fast", "tier1")
     def testExtend(self):
         """
         This is example test should set summary
@@ -41,27 +35,25 @@ class TestPinger(MachineCase):
         self.testBasic()
 
 
-@FMF.tag("example")
-@nondestructive
-@skipDistroPackage()
-class TestXHRProxy(MachineCase):
+@testlib.skipBeiboot("no local overrides/config in beiboot mode")
+@testlib.nondestructive
+class TestXHRProxy(testlib.MachineCase):
     def setUp(self):
         super().setUp()
         self.restore_dir("/home/admin")
         self.machine.execute("mkdir -p ~admin/.local/share/cockpit")
-        self.machine.upload([os.path.join(EXAMPLES_DIR, "xhr-proxy")], "~admin/.local/share/cockpit/")
+        self.machine.upload([os.path.join(EXAMPLES_DIR, "xhr-proxy")], "/home/admin/.local/share/cockpit/")
 
-    @FMF.tag("example2")
-    @skipImage("No Python installed", "fedora-coreos")
+    @testlib.skipOstree("No Python installed")
     def testBasic(self):
         m = self.machine
         b = self.browser
 
         # set up served directory
         httpdir = self.vm_tmpdir + "/root"
-        m.execute("mkdir {0} && echo world > {0}/hello.txt".format(httpdir))
+        m.write(f"{httpdir}/hello.txt", "world\n")
         # start webserver
-        pid = m.spawn(f"cd {httpdir} && exec python3 -m http.server 12345", "httpserver")
+        pid = m.spawn(f"cd {httpdir}; exec python3 -m http.server 12345", "httpserver")
         self.addCleanup(m.execute, "kill %i" % pid)
         self.machine.wait_for_cockpit_running(port=12345)  # wait for changelog HTTP server to start up
 
@@ -87,19 +79,20 @@ class TestXHRProxy(MachineCase):
         b.wait_in_text("#output", "File not found")
 
 
-@FMF.tag("example")
-@nondestructive
-@skipDistroPackage()
-class TestLongRunning(MachineCase):
+@testlib.skipBeiboot("no local overrides/config in beiboot mode")
+@testlib.nondestructive
+class TestLongRunning(testlib.MachineCase):
 
     def setUp(self):
         super().setUp()
         m = self.machine
+        self.restore_dir("/home/admin")
         m.execute("mkdir -p ~admin/.local/share/cockpit")
-        m.upload([os.path.join(EXAMPLES_DIR, "long-running-process")], "~admin/.local/share/cockpit/")
+        m.upload([os.path.join(EXAMPLES_DIR, "long-running-process")], "/home/admin/.local/share/cockpit/")
         # clean up after test failures
         self.addCleanup(m.execute, "systemctl stop cockpit-longrunning.service 2>/dev/null && systemctl reset-failed cockpit-longrunning.service || true")
 
+    # sometimes fails with: unexpected failure of GetUnit(cockpit-longrunning.service): Not permitted to perform this action
     def testBasic(self):
         b = self.browser
         m = self.machine
@@ -130,7 +123,7 @@ class TestLongRunning(MachineCase):
         self.assertEqual(m.execute("systemctl is-active cockpit-longrunning.service || true").strip(), "activating")
 
         # resume process
-        m.execute(f"mkdir -p {self.vm_tmpdir} && touch {ack_file}")
+        m.execute(f"mkdir -p {self.vm_tmpdir}; touch {ack_file}")
         b.wait_in_text("#output", "\nSTEP_B\n")
         # wait for completion
         b.wait_in_text("#output", "\nDONE\n")
@@ -157,7 +150,7 @@ class TestLongRunning(MachineCase):
         self.assertNotIn("\nNOTME", out)
         # does not contain previous logs
         self.assertNotIn("STEP_B", out)
-        b.wait_text("button#run", "Start")
+        b.wait_text("button#run", "Reset")
 
         # failing state gets picked up on page reconnect
         b.logout()
@@ -167,15 +160,16 @@ class TestLongRunning(MachineCase):
         out = b.text("#output")
         self.assertIn("\nBREAK_A\n", out)
         self.assertNotIn("\nNOTME", out)
-        b.wait_visible("button#run:disabled")
-        b.wait_text("button#run", "Start")
+        b.wait_text("button#run", "Reset")
 
         # reset
-        m.execute("systemctl reset-failed cockpit-longrunning.service")
+        b.click("button#run")
         b.wait_text("#state", "cockpit-longrunning.service stopped")
 
         # cancel long-running command
-        b.set_val("#command", "for i in $(seq 100); do echo LONG$i; sleep 1; done")
+        b.set_val("#command", "for i in $(seq 100); do echo $FOOBAR$i; sleep 1; done")
+        # ensure we can set systemd-run arguments
+        b.set_val("#sysrun-args", '--setenv=FOOBAR=LONG')
         b.wait_text("button#run", "Start")
         b.click("button#run")
         b.wait_text("#state", "cockpit-longrunning.service running")
@@ -190,4 +184,4 @@ class TestLongRunning(MachineCase):
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

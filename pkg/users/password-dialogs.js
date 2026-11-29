@@ -1,30 +1,18 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2020 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from 'cockpit';
 import React from 'react';
 import { superuser } from "superuser";
-import { Form, FormGroup, TextInput } from '@patternfly/react-core';
+import { Form, FormGroup } from "@patternfly/react-core/dist/esm/components/Form/index.js";
+import { TextInput } from "@patternfly/react-core/dist/esm/components/TextInput/index.js";
 
 import { has_errors } from "./dialog-utils.js";
 import { show_modal_dialog, apply_modal_dialog } from "cockpit-components-dialog.jsx";
 import { password_quality, PasswordFormFields } from "cockpit-components-password.jsx";
+import { FormHelper } from "cockpit-components-form-helper";
 
 const _ = cockpit.gettext;
 
@@ -57,7 +45,7 @@ function passwd_self(old_pass, new_pass) {
             proc.close("timeout");
         }, 10 * 1000);
 
-        const proc = cockpit.spawn(["/usr/bin/passwd"], { pty: true, environ: ["LC_ALL=C"], err: "out" })
+        const proc = cockpit.spawn(["passwd"], { pty: true, environ: ["LC_ALL=C"], err: "out" })
                 .always(function() {
                     window.clearInterval(timeout);
                 })
@@ -65,7 +53,7 @@ function passwd_self(old_pass, new_pass) {
                     resolve();
                 })
                 .fail(function(ex) {
-                    if (ex.exit_status || ex.problem == "timeout")
+                    if (ex.exit_status || ex.problem === "timeout")
                         ex = new Error(failure);
                     reject(ex);
                 })
@@ -128,10 +116,7 @@ export function passwd_change(user, new_pass) {
 }
 
 function SetPasswordDialogBody({ state, errors, change }) {
-    const {
-        need_old, password_old, password, password_confirm,
-        password_strength, password_message, current_user,
-    } = state;
+    const { need_old, password_old, current_user } = state;
 
     return (
         <Form isHorizontal onSubmit={apply_modal_dialog}>
@@ -139,21 +124,16 @@ function SetPasswordDialogBody({ state, errors, change }) {
             <>
                 <input hidden disabled value={current_user} />
                 <FormGroup label={_("Old password")}
-                           helperTextInvalid={errors && errors.password_old}
-                           validated={(errors && errors.password_old) ? "error" : "default"}
                            fieldId="account-set-password-old">
                     <TextInput className="check-passwords" type="password" id="account-set-password-old"
-                               autocomplete="current-password" value={password_old} onChange={value => change("password_old", value)} />
+                               autoComplete="current-password" value={password_old} onChange={(_event, value) => change("password_old", value)} />
+                    <FormHelper helperTextInvalid={errors?.password_old} />
                 </FormGroup>
             </> }
-            <PasswordFormFields password={password}
-                                password_confirm={password_confirm}
-                                password_label={_("New password")}
+            <PasswordFormFields password_label={_("New password")}
                                 password_confirm_label={_("Confirm new password")}
-                                password_strength={password_strength}
-                                password_message={password_message}
-                                error_password={errors && errors.password}
-                                error_password_confirm={errors && errors.password_confirm}
+                                error_password={errors?.password}
+                                error_password_confirm={errors?.password_confirm}
                                 idPrefix="account-set-password"
                                 change={change} />
         </Form>
@@ -163,15 +143,14 @@ function SetPasswordDialogBody({ state, errors, change }) {
 export function set_password_dialog(account, current_user) {
     let dlg = null;
 
-    const change_self = (account.name == current_user && !superuser.allowed);
+    const change_self = (account.name === current_user && !superuser.allowed);
 
     const state = {
         need_old: change_self,
-        current_user: current_user,
+        current_user,
         password_old: "",
         password: "",
         password_confirm: "",
-        password_strength: "",
         confirm_weak: false,
     };
 
@@ -182,23 +161,10 @@ export function set_password_dialog(account, current_user) {
     function change(field, value) {
         state[field] = value;
 
-        if (state.password != old_password) {
+        if (state.password !== old_password) {
             state.confirm_weak = false;
             old_password = state.password;
             errors = { };
-            if (state.password) {
-                password_quality(state.password)
-                        .catch(ex => {
-                            return { value: 0 };
-                        })
-                        .then(strength => {
-                            state.password_strength = strength.value;
-                            state.password_message = strength.message;
-                            update();
-                        });
-            } else {
-                state.password_strength = "";
-            }
         }
 
         update();
@@ -207,7 +173,7 @@ export function set_password_dialog(account, current_user) {
     function validate(force, password, password_confirm) {
         const errs = { };
 
-        if (password != password_confirm)
+        if (password !== password_confirm)
             errs.password_confirm = _("The passwords do not match");
 
         if (password.length > 256)
@@ -215,7 +181,7 @@ export function set_password_dialog(account, current_user) {
 
         return password_quality(password, force)
                 .catch(ex => {
-                    errs.password = (ex.message || ex.toString()).replace("\n", " ");
+                    errs.password = (ex.message || ex.toString()).replaceAll("\n", " ");
                 })
                 .then(() => {
                     errors = errs;
@@ -224,7 +190,7 @@ export function set_password_dialog(account, current_user) {
     }
 
     function passwd_check(force, password, password_confirm, password_old) {
-        return validate(force, password, password_confirm, password_old).then(valid => {
+        return validate(force, password, password_confirm).then(valid => {
             if (valid) {
                 if (change_self)
                     return passwd_self(password_old, password);
@@ -298,8 +264,8 @@ export function reset_password_dialog(account) {
                 caption: _("Reset password"),
                 style: "primary",
                 clicked: () => {
-                    return cockpit.spawn(["/usr/bin/passwd", "-e", account.name],
-                                         { superuser : true, err: "message" });
+                    return cockpit.spawn(["passwd", "-e", account.name],
+                                         { superuser: "require", err: "message" });
                 }
             }
         ]

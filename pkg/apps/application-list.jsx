@@ -1,42 +1,93 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2017 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from "cockpit";
 import React, { useState } from "react";
-import {
-    Alert, AlertActionCloseButton,
-    Button, Card,
-    DataList, DataListItem, DataListItemRow, DataListCell,
-    DataListAction,
-    DataListItemCells,
-    Flex, FlexItem,
-    Page, PageSection, PageSectionVariants,
-} from "@patternfly/react-core";
+import { Alert, AlertActionCloseButton, AlertActionLink } from "@patternfly/react-core/dist/esm/components/Alert/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { DataList, DataListAction, DataListCell, DataListItem, DataListItemCells, DataListItemRow } from "@patternfly/react-core/dist/esm/components/DataList/index.js";
+import { Flex, FlexItem } from "@patternfly/react-core/dist/esm/layouts/Flex/index.js";
+import { Page, PageSection } from "@patternfly/react-core/dist/esm/components/Page/index.js";
+import { Stack, StackItem } from "@patternfly/react-core/dist/esm/layouts/Stack/index.js";
+
 import { RebootingIcon } from "@patternfly/react-icons";
 
-import * as PackageKit from "./packagekit.js";
-import { read_os_release } from "os-release.js";
-import { icon_url, show_error, launch, ProgressBar, CancelButton } from "./utils.jsx";
-import { ActionButton } from "./application.jsx";
+import { get_manifest_config_matchlist } from "utils";
+import { read_os_release } from "os-release";
 import { EmptyStatePanel } from "cockpit-components-empty-state.jsx";
+import { useInit } from "hooks";
+
+import { ProgressReporter, icon_url, show_error, launch, ProgressBar, CancelButton } from "./utils";
+import { ActionButton } from "./application.jsx";
+import { getPackageManager } from "packagemanager.js";
+import { Title, TitleSizes } from "@patternfly/react-core/dist/esm/components/Title";
 
 const _ = cockpit.gettext;
+
+async function refresh_appstream_metadata(origin_files, config_packages, data_packages, progress_cb) {
+    /* In addition to refreshing the repository metadata, we also
+     * update all packages that contain AppStream collection metadata.
+     *
+     * AppStream collection metadata is arguably part of the
+     * repository metadata and should be updated during a regular
+     * refresh of the repositories.  On some distributions this is
+     * what happens, but on others (such as Fedora), the collection
+     * metadata is delivered in packages.  We find them and update
+     * them explicitly.
+     *
+     * Also, we have two explicit lists of packages, and we make sure
+     * that they are installed.  The first list contains packages that
+     * configure the system to retrieve AppStream data as part of
+     * repository metadata, and the second list contains packages that
+     * contain AppStream data themselves.
+     */
+    const packagemanager = await getPackageManager();
+    const progress = new ProgressReporter(0, 1, progress_cb);
+
+    if (config_packages.length > 0) {
+        progress.base = 0;
+        progress.range = 5;
+
+        await packagemanager.install_packages(config_packages, progress.progress_reporter);
+    }
+
+    const origin_pkgs = new Set(await packagemanager.find_file_packages(origin_files, progress.progress_reporter));
+
+    progress.base = 6;
+    progress.range = 69;
+    await packagemanager.refresh(true, progress.progress_reporter);
+
+    progress.base = 75;
+    progress.range = 5;
+
+    const updates = await packagemanager.get_updates(false, progress.progress_reporter);
+    const filtered_updates = [];
+
+    for (const update of updates) {
+        if (origin_pkgs.has(update.name))
+            filtered_updates.push(update);
+    }
+
+    progress.base = 80;
+    progress.range = 15;
+
+    if (filtered_updates.length > 0)
+        return packagemanager.update_packages(filtered_updates, {
+            on_package: () => {},
+            on_notify: (data) => progress.progress_reporter({
+                percentage: data.percentage,
+                waiting: false,
+                cancel: data.cancel,
+            }),
+        });
+
+    if (data_packages.length > 0) {
+        progress.range = 95;
+        await packagemanager.install_packages(data_packages, progress.progress_reporter);
+    }
+}
 
 const ApplicationRow = ({ comp, progress, progress_title, action }) => {
     const [error, setError] = useState();
@@ -50,7 +101,11 @@ const ApplicationRow = ({ comp, progress, progress_title, action }) => {
 
     let summary_or_progress;
     if (progress) {
-        summary_or_progress = <ProgressBar title={progress_title} data={progress} />;
+        summary_or_progress = (
+            <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
+                <span id={comp.name + "-progress"} className="progress-title-span">{progress_title}</span>
+                <ProgressBar data={progress} ariaLabelledBy={comp.name + "-progress"} />
+            </Flex>);
     } else {
         if (error) {
             summary_or_progress = (
@@ -72,7 +127,7 @@ const ApplicationRow = ({ comp, progress, progress_title, action }) => {
                 <DataListItemCells
                     dataListCells={[
                         <DataListCell isIcon key="icon">
-                            <img src={icon_url(comp.icon)} role="presentation" alt="" />
+                            <img src={icon_url(comp.icon)} alt={cockpit.format(_("icon of $0"), comp.name)} />
                         </DataListCell>,
                         <DataListCell width={1} key="app name">
                             {name}
@@ -92,42 +147,60 @@ const ApplicationRow = ({ comp, progress, progress_title, action }) => {
 
 export const ApplicationList = ({ metainfo_db, appProgress, appProgressTitle, action }) => {
     const [progress, setProgress] = useState(false);
+    const [dataPackagesInstalled, setDataPackagesInstalled] = useState(null);
     const comps = [];
     for (const id in metainfo_db.components)
         comps.push(metainfo_db.components[id]);
     comps.sort((a, b) => a.name.localeCompare(b.name));
 
-    function get_config(name, distro_id, def) {
-        if (cockpit.manifests.apps && cockpit.manifests.apps.config) {
-            let val = cockpit.manifests.apps.config[name];
-            if (typeof val === 'object' && val !== null && !Array.isArray(val))
-                val = val[distro_id];
-            return val !== undefined ? val : def;
-        } else {
-            return def;
+    async function check_missing_data(packages) {
+        try {
+            const packagemanager = await getPackageManager();
+            setDataPackagesInstalled(await packagemanager.is_installed(packages));
+        } catch (e) {
+            console.warn("Failed to check missing AppStream metadata packages:", e.toString());
         }
     }
 
-    function refresh() {
-        read_os_release().then(os_release =>
-            PackageKit.refresh(metainfo_db.origin_files,
-                               get_config('appstream_config_packages', os_release.ID, []),
-                               get_config('appstream_data_packages', os_release.ID, []),
-                               setProgress))
-                .finally(() => setProgress(false))
-                .catch(show_error);
+    async function get_packages() {
+        const os_release = await read_os_release();
+        // ID is a single value, ID_LIKE is a list
+        const os_list = [os_release?.ID, ...(os_release?.ID_LIKE || "").split(/\s+/)];
+        const configPackages = get_manifest_config_matchlist('apps', 'appstream_config_packages', [], os_list);
+        const dataPackages = get_manifest_config_matchlist('apps', 'appstream_data_packages', [], os_list);
+        return [configPackages, dataPackages];
     }
 
-    let refresh_progress, refresh_button, tbody;
+    useInit(async () => {
+        const [config, data] = await get_packages();
+        await check_missing_data([...config, ...data]);
+    });
+
+    async function refresh() {
+        const [configPackages, dataPackages] = await get_packages();
+        try {
+            await refresh_appstream_metadata(metainfo_db.origin_files,
+                                             configPackages,
+                                             dataPackages,
+                                             setProgress);
+        } catch (e) {
+            show_error(e);
+        } finally {
+            await check_missing_data([...dataPackages, ...configPackages]);
+            setProgress(false);
+        }
+    }
+
+    let refresh_progress;
+    let refresh_button;
+    let tbody;
     if (progress) {
-        refresh_progress = <ProgressBar size="sm" title={_("Checking for new applications")} data={progress} />;
+        refresh_progress = <ProgressBar id="refresh-progress" size="sm" data={progress} />;
         refresh_button = <CancelButton data={progress} />;
     } else {
         refresh_progress = null;
         refresh_button = (
-            <Button variant="secondary" onClick={refresh} id="refresh" aria-label={ _("Update package information") }>
-                <RebootingIcon />
-            </Button>
+            <Button icon={<RebootingIcon />} variant="secondary" onClick={refresh} id="refresh" aria-label={_("Update package information")} />
         );
     }
 
@@ -138,28 +211,49 @@ export const ApplicationList = ({ metainfo_db, appProgress, appProgressTitle, ac
                                                action={action} />);
     }
 
+    const data_missing_msg = (dataPackagesInstalled === false && !refresh_progress)
+        ? _("Application information is missing")
+        : null;
+
     return (
-        <Page id="list-page">
-            <PageSection variant={PageSectionVariants.light} className="ct-pagesection-mobile">
+        <Page id="list-page" data-packages-checked={dataPackagesInstalled !== null} className="pf-m-no-sidebar">
+            <PageSection hasBodyWrapper={false}>
                 <Flex alignItems={{ default: 'alignItemsCenter' }}>
-                    <h2 className="pf-u-font-size-3xl">{_("Applications")}</h2>
+                    <Title headingLevel="h2" size={TitleSizes['3xl']}>
+                        {_("Applications")}
+                    </Title>
                     <FlexItem align={{ default: 'alignRight' }}>
-                        <Flex>
-                            {refresh_progress}
-                            {refresh_button}
+                        <Flex alignItems={{ default: 'alignItemsCenter' }} spacer={{ default: 'spacerXs' }}>
+                            <FlexItem>
+                                {refresh_progress}
+                            </FlexItem>
+                            <FlexItem>
+                                {refresh_button}
+                            </FlexItem>
                         </Flex>
                     </FlexItem>
                 </Flex>
             </PageSection>
-            {comps.length == 0
-                ? <EmptyStatePanel title={ _("No applications installed or available.") } />
-                : <PageSection className="ct-pagesection-mobile">
-                    <Card>
-                        <DataList aria-label={_("Applications list")}>
-                            { tbody }
-                        </DataList>
-                    </Card>
-                </PageSection>}
+            {comps.length === 0
+                ? <EmptyStatePanel title={ _("No applications installed or available.") }
+                                   paragraph={data_missing_msg}
+                                   action={ data_missing_msg && _("Install application information")} onAction={refresh} />
+                : <PageSection hasBodyWrapper={false}>
+                    <Stack hasGutter>
+                        {!progress && data_missing_msg &&
+                            <StackItem key="missing-meta-alert">
+                                <Alert variant="warning" isInline title={data_missing_msg}
+                                    actionLinks={ <AlertActionLink onClick={refresh}>{_("Install")}</AlertActionLink>} />
+                            </StackItem>
+                        }
+                        <StackItem>
+                            <DataList aria-label={_("Applications list")}>
+                                { tbody }
+                            </DataList>
+                        </StackItem>
+                    </Stack>
+                </PageSection>
+            }
         </Page>
     );
 };

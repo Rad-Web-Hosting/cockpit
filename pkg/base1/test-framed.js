@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 import QUnit from "qunit-tests";
 
@@ -9,12 +10,12 @@ function parent_window(assert) {
     assert.expect(7);
     window.assert = assert; // for the child frame
 
-    document.getElementById("qunit-header").innerHTML = "Cockpit Parent Frame";
+    document.getElementById("qunit-header").textContent = "Cockpit Parent Frame";
     window.name = "cockpit1";
     let initialized = false;
     let frame;
 
-    cockpit.transport.filter(function(message, channel, control) {
+    cockpit.transport.filter(function (message, channel, control) { // eslint-disable-line array-callback-return
         if (initialized)
             frame.postMessage(message, cockpit.transport.origin);
     });
@@ -25,8 +26,13 @@ function parent_window(assert) {
             done();
         } else if (message.indexOf && message.indexOf('"init"') !== -1) {
             initialized = true;
-            frame.postMessage('\n{ "command": "init", "version": 1, "a": "b", "host" : "frame_host"  }',
-                              cockpit.transport.origin);
+            frame.postMessage("\n" + JSON.stringify({
+                command: "init",
+                version: 1,
+                a: "b",
+                host: "frame_host",
+                "channel-seed": cockpit.transport.options["channel-seed"] + "1!",
+            }), cockpit.transport.origin);
         } else {
             const ret = cockpit.transport.inject(message);
             if (!ret) console.error("inject failed");
@@ -51,7 +57,7 @@ function child_frame() {
     let spawn_done = false;
     let binary_done = false;
 
-    const promise = cockpit.spawn(["/bin/sh", "-c", "echo hi"], { host : "localhost" })
+    const promise = cockpit.spawn(["/bin/sh", "-c", "echo hi"], { host: "localhost" })
             .then(resp => {
                 assert.equal(resp, "hi\n", "framed channel got output");
             })
@@ -59,14 +65,15 @@ function child_frame() {
                 assert.equal(promise.state(), "resolved", "framed channel closed");
                 assert.equal(cockpit.transport.host, "frame_host", "framed cockpit.transport.host");
                 spawn_done = true;
-                if (spawn_done && binary_done) {
+                if (binary_done) {
                     cockpit.transport.close();
                 }
             });
 
     const channel = cockpit.channel({
-        payload: "echo", binary: true,
-        host : "localhost"
+        payload: "echo",
+        binary: true,
+        host: "localhost"
     });
     channel.addEventListener("message", function(ev, payload) {
         assert.equal(typeof payload[0], "number", "binary channel got a byte array");
@@ -82,7 +89,7 @@ function child_frame() {
     channel.addEventListener("close", (ev, options) => {
         assert.notOk(options.reason, "binary channel close cleanly");
         binary_done = true;
-        if (spawn_done && binary_done)
+        if (spawn_done)
             cockpit.transport.close();
     });
 

@@ -1,27 +1,14 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2013 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
 
 import re
-import subprocess
+import time
 
-import parent
-from testlib import *
+import testlib
 
 
 def kill_user_admin(machine):
@@ -30,10 +17,12 @@ def kill_user_admin(machine):
     machine.execute("loginctl terminate-user admin || systemctl kill user-1000.slice")
 
 
-def authorize_user(m, user, public_keys=["verify/files/ssh/id_rsa.pub"]):
+def authorize_user(m, user, public_keys=None):
+    if public_keys is None:
+        public_keys = ["verify/files/ssh/id_rsa.pub"]
     m.execute(f"mkdir -p /home/{user}/.ssh")
     m.upload(public_keys, f"/home/{user}/.ssh/authorized_keys")
-    m.execute("chown -R {0}:{0} /home/{0}/.ssh/".format(user))
+    m.execute(f"chown -R {user}:{user} /home/{user}/.ssh/")
     m.execute(f"chmod 600 /home/{user}/.ssh/authorized_keys")
     m.execute(f"chmod 700 /home/{user}/.ssh")
 
@@ -41,7 +30,6 @@ def authorize_user(m, user, public_keys=["verify/files/ssh/id_rsa.pub"]):
 LOAD_KEYS = [
     "id_rsa",  # password: foobar
     "id_ecdsa",  # no password
-    "id_dsa",  # password: badbad
     "id_ed25519",  # password: locked
 ]
 
@@ -51,16 +39,10 @@ KEY_IDS = [
     "256 SHA256:Wd028KYmG3OVLp7dBmdx0gMR7VcarJVIfaTtKqYCmak /home/admin/.ssh/id_ed25519 (ED25519)"
 ]
 
-KEY_IDS_MD5 = [
-    "2048 93:40:9e:67:82:78:a8:99:89:39:d5:ba:e0:50:70:e1 /home/admin/.ssh/id_rsa (RSA)",
-    "256 bd:56:df:c3:ff:e4:1d:9d:f5:c4:b9:cc:64:00:d5:93 /home/admin/.ssh/id_ecdsa (ECDSA)",
-    "256 b5:80:1b:f5:98:89:2a:39:f3:78:b3:64:5c:64:33:17 /home/admin/.ssh/id_ed25519 (ED25519)",
-]
 
-
-@skipImage("TODO: ssh key check fails on Arch Linux", "arch")
-@skipDistroPackage()
-class TestMultiMachineKeyAuth(MachineCase):
+@testlib.skipImage("TODO: ssh key check fails on Arch Linux", "arch")
+@testlib.skipBeiboot("host switching disabled in beiboot mode")
+class TestMultiMachineKeyAuth(testlib.MachineCase):
     provision = {
         "machine1": {"address": "10.111.113.1/20"},
         "machine2": {"address": "10.111.113.2/20"},
@@ -69,12 +51,12 @@ class TestMultiMachineKeyAuth(MachineCase):
     def load_key(self, name, password):
         self.browser.switch_to_top()
         self.browser.eval_js("loaded = false")
-        self.browser.eval_js("""
+        self.browser.eval_js(f"""
             load = function (user) {{
-                const proc = cockpit.spawn([ 'ssh-add', '{0}' ], {{ pty: true, directory: user.home + '/.ssh' }});
+                const proc = cockpit.spawn([ 'ssh-add', '{name}' ], {{ pty: true, directory: user.home + '/.ssh' }});
                 proc.stream(data => {{
                         if (data.indexOf('passphrase') !== -1)
-                            proc.input('{1}\\n', true);
+                            proc.input('{password}\\n', true);
                         console.log(data);
                     }})
                     .then(() => {{
@@ -84,16 +66,15 @@ class TestMultiMachineKeyAuth(MachineCase):
                         console.error(JSON.stringify(ex));
                     }});
             }}
-        """.format(name, password))
-        self.browser.eval_js("cockpit.user().done(load)")
+        """)
+        self.browser.eval_js("cockpit.user().then(load)")
         self.browser.wait_js_cond('loaded === true')
 
-    def check_keys(self, keys_md5, keys):
+    def check_keys(self, keys):
         def normalize(k):
-            return re.sub("/home/admin/\\.ssh/[^ ]*|test@test|ecdsa w/o comment", "", k)
-        self.assertIn(normalize(self.browser.eval_js("cockpit.spawn([ 'ssh-add', '-l' ])")),
-                      [normalize("\n".join(keys_md5) + "\n"),
-                       normalize("\n".join(keys) + "\n")])
+            return re.sub(r"(/var)?/home/admin/\.ssh/[^ ]*|test@test|ecdsa w/o comment", "", k)
+        self.assertEqual(normalize(self.browser.eval_js("cockpit.spawn([ 'ssh-add', '-l' ])")),
+                         normalize("\n".join(keys) + "\n"))
 
     def setUp(self):
         super().setUp()
@@ -101,26 +82,27 @@ class TestMultiMachineKeyAuth(MachineCase):
 
         # Add user
         self.machine2.disconnect()
-        self.machine2.execute("useradd user -c 'User' || true", direct=True)
+        self.machine2.execute("useradd user -c User", direct=True)
         self.machine2.execute(
             "sed -i 's/.*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config $(ls /etc/ssh/sshd_config.d/* 2>/dev/null || true)", direct=True)
-        # HACK - Increase MaxAuthTries because of
-        # https://bugs.libssh.org/T233 and because we have a lot of
-        # keys and cockpit-ssh tries them all, and many of them twice.
-        self.machine2.execute("echo 'MaxAuthTries 100' >>/etc/ssh/sshd_config")
-        self.machine2.execute(
-            "( ! systemctl is-active sshd.socket || systemctl stop sshd.socket) && systemctl restart sshd.service", direct=True)
+        self.machine2.execute(self.restart_sshd, direct=True)
         self.machine2.wait_execute()
 
         # Disable preloading on all machines ("machine1" is done in testlib.py)
         # Preloading on machines with debug build can overload the browser and cause slowness and browser crashes
         # In these tests we actually switch between machines in quick succession which can make things even worse
         if self.is_devel_build():
-            self.machines["machine2"].write("/usr/share/cockpit/packagekit/override.json", '{ "preload": [ ] }')
-            self.machines["machine2"].write("/usr/share/cockpit/systemd/override.json", '{ "preload": [ ] }')
+            self.disable_preload("packagekit", "playground", "systemd", machine=self.machine2)
+        else:
+            # Disable packagekit for RAM constraint
+            self.disable_preload("packagekit", machine=self.machine)
+            self.disable_preload("packagekit", machine=self.machine2)
+
+        # enable multi-host
+        self.enable_multihost(self.machine)
 
     # Possible workaround - ssh as `admin` and just do `m.execute()`
-    @skipBrowser("Firefox cannot do `cockpit.spawn`", "firefox")
+    @testlib.skipBrowser("Firefox cannot do `cockpit.spawn`", "firefox")
     def testBasic(self):
         b = self.browser
         m1 = self.machine
@@ -138,20 +120,14 @@ class TestMultiMachineKeyAuth(MachineCase):
 
         self.login_and_go("/system")
 
-        try:
-            m1.execute("ps xa | grep ssh-agent | grep -v grep")
-        except subprocess.CalledProcessError:
-            assert False, "No running ssh-agent found"
-
-        # pam-ssh-add isn't used on OSTree
-        if m1.ostree_image:
+        # pam-ssh-add isn't used with ws container
+        if m1.ws_container:
             self.load_key('id_rsa', 'foobar')
-            self.check_keys(["2048 93:40:9e:67:82:78:a8:99:89:39:d5:ba:e0:50:70:e1 id_rsa (RSA)"],
-                            ["2048 SHA256:SRvBhCmkCEVnJ6ascVH0AoVEbS3nPbowZkNevJnXtgw id_rsa (RSA)"])
+            self.check_keys(["2048 SHA256:SRvBhCmkCEVnJ6ascVH0AoVEbS3nPbowZkNevJnXtgw id_rsa (RSA)"])
         else:
             # Check our keys were loaded.
             self.load_key("id_ed25519", "locked")
-            self.check_keys(KEY_IDS_MD5, KEY_IDS)
+            self.check_keys(KEY_IDS)
 
         # Add machine
         b.switch_to_top()
@@ -161,6 +137,8 @@ class TestMultiMachineKeyAuth(MachineCase):
 
         b.wait_text(f'#hosts_setup_server_dialog {self.primary_btn_class}', "Add")
         b.click(f'#hosts_setup_server_dialog {self.primary_btn_class}')
+        b.wait_visible('#hosts_connect_server_dialog')
+        b.click('#hosts_connect_server_dialog button.pf-m-warning')
         b.wait_in_text('#hosts_setup_server_dialog', "You are connecting to 10.111.113.2 for the first time.")
         b.click(f'#hosts_setup_server_dialog {self.primary_btn_class}')
         b.wait_in_text('#hosts_setup_server_dialog h1', "Log in to")
@@ -183,9 +161,6 @@ class TestMultiMachineKeyAuth(MachineCase):
         b.logout()
         b.wait_visible("#login")
 
-        # Make sure ssh-agent exits
-        wait(lambda: "ssh-agent" not in m1.execute("ps xa | grep ss[h]-agent || true"))
-
         self.login_and_go("/system")
         b.switch_to_top()
         # pam-ssh-add isn't used on OSTree
@@ -193,6 +168,8 @@ class TestMultiMachineKeyAuth(MachineCase):
             self.load_key('id_rsa', 'foobar')
 
         b.go("/@10.111.113.2")
+        b.wait_visible('#hosts_connect_server_dialog')
+        b.click('#hosts_connect_server_dialog button.pf-m-warning')
         b.wait_visible("iframe.container-frame[name='cockpit1:10.111.113.2/system']")
 
         # Change user
@@ -200,6 +177,9 @@ class TestMultiMachineKeyAuth(MachineCase):
         m2.execute("rm /home/admin/.ssh/authorized_keys")
 
         b.click("#hosts-sel button")
+        # the opening animation takes quite long, don't move elements underneath mouse clicks
+        b.wait_js_cond('ph_count_animations("#nav-hosts") == 0')
+        time.sleep(0.2)
         b.click("button:contains('Edit hosts')")
         b.click("#nav-hosts .nav-item a[href='/@10.111.113.2'] + span button.nav-action.pf-m-secondary")
 
@@ -232,22 +212,20 @@ class TestMultiMachineKeyAuth(MachineCase):
                                     "sudo: a password is required")
 
     # Possible workaround - ssh as `admin` and just do `m.execute()`
-    @skipBrowser("Firefox cannot do `cockpit.spawn`", "firefox")
     def testLockedIdentity(self):
         b = self.browser
         m1 = self.machine
         m2 = self.machine2
 
         # upload id_ed25519 (password: locked)
-        m1.execute("mkdir -p /home/admin/.ssh")
-        m1.upload(["verify/files/ssh/id_ed25519", "verify/files/ssh/id_ed25519.pub",
-                   "verify/files/ssh/id_rsa", "verify/files/ssh/id_rsa.pub"],
-                  "/home/admin/.ssh/")
         m1.write("/home/admin/.ssh/config", """
 Host 10.111.113.2
     User user
     IdentityFile /home/admin/.ssh/id_ed25519
 """)
+        m1.upload(["verify/files/ssh/id_ed25519", "verify/files/ssh/id_ed25519.pub",
+                   "verify/files/ssh/id_rsa", "verify/files/ssh/id_rsa.pub"],
+                  "/home/admin/.ssh/")
         m1.execute("chmod 400 /home/admin/.ssh/*")
         m1.execute("chown -R admin:admin /home/admin/.ssh")
         authorize_user(m2, "user", ["verify/files/ssh/id_ed25519.pub"])
@@ -258,16 +236,21 @@ Host 10.111.113.2
         self.load_key('id_rsa', 'foobar')
 
         b.click("#hosts-sel button")
+        # the opening animation takes quite long, don't move elements underneath mouse clicks
+        b.wait_js_cond('ph_count_animations("#nav-hosts") == 0')
+        time.sleep(0.2)
         b.click("button:contains('Add new host')")
         b.wait_visible('#hosts_setup_server_dialog')
         b.set_input_text('#add-machine-address', "10.111.113.2")
         b.click("#hosts_setup_server_dialog .pf-m-primary")
+        b.wait_visible('#hosts_connect_server_dialog')
+        b.click('#hosts_connect_server_dialog button.pf-m-warning')
         b.wait_in_text("#hosts_setup_server_dialog", "You are connecting to 10.111.113.2 for the first time.")
         b.click("#hosts_setup_server_dialog .pf-m-primary")
         b.wait_in_text("#hosts_setup_server_dialog", "/home/admin/.ssh/id_ed25519")
         b.set_input_text("#locked-identity-password", "locked")
         b.click("#hosts_setup_server_dialog .pf-m-primary")
-        b.wait_visible("a[href='/@10.111.113.2']")
+        b.enter_page("/system", "10.111.113.2")
         self.allow_hostkey_messages()
 
     def testLockedDefaultIdentity(self):
@@ -277,7 +260,7 @@ Host 10.111.113.2
 
         # Upload id_rsa and change its password to something else so
         # that it is not automatically loaded into the agent.  id_rsa
-        # should be tried autoamtically without needing to configure
+        # should be tried automatically without needing to configure
         # it explicitly in ~/.ssh/config.
 
         m1.execute("mkdir -p /home/admin/.ssh")
@@ -292,18 +275,23 @@ Host 10.111.113.2
         b.switch_to_top()
 
         b.click("#hosts-sel button")
+        # the opening animation takes quite long, don't move elements underneath mouse clicks
+        b.wait_js_cond('ph_count_animations("#nav-hosts") == 0')
+        time.sleep(0.2)
         b.click("button:contains('Add new host')")
         b.wait_visible('#hosts_setup_server_dialog')
         b.set_input_text("#add-machine-address", "10.111.113.2")
         b.click("#hosts_setup_server_dialog .pf-m-primary")
+        b.wait_visible('#hosts_connect_server_dialog')
+        b.click('#hosts_connect_server_dialog button.pf-m-warning')
         b.wait_in_text("#hosts_setup_server_dialog", "You are connecting to 10.111.113.2 for the first time.")
         b.click("#hosts_setup_server_dialog .pf-m-primary")
         b.wait_in_text("#hosts_setup_server_dialog", "/home/admin/.ssh/id_rsa")
         b.set_input_text("#locked-identity-password", "foobarfoo")
         b.click("#hosts_setup_server_dialog .pf-m-primary")
-        b.wait_visible("a[href='/@10.111.113.2']")
+        b.enter_page("/system", "10.111.113.2")
         self.allow_hostkey_messages()
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

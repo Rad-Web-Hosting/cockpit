@@ -1,252 +1,264 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 @use "ct-card";
 @use "page";
+@use "global-variables" as *;
+
+@use "@patternfly/patternfly/utilities/Spacing/spacing.css";
+// For .pf-v6-u-display-flex
+@use "@patternfly/patternfly/utilities/Display/display.css";
 
 /* Style the list cards as ct-cards */
-.pf-c-page__main-section .pf-c-card {
-    @extend .ct-card;
+.pf-v6-c-page__main-section .pf-v6-c-card {
+  @extend .ct-card;
 }
 
-.pf-c-table tr:nth-child(1) {
-    > td, th {
-        --pf-c-table--cell--PaddingTop: 0.5rem;
-        --pf-c-table--cell--PaddingBottom: 0.5rem;
+.pf-v6-c-table tr:nth-child(1) {
+  > td, th {
+    padding-block: var(--pf-v6-c-table--cell--PaddingBlockStart) var(--pf-v6-c-table--cell--PaddingBlockEnd);
+    padding-inline: var(--pf-v6-c-table--cell--PaddingInlineStart) var(--pf-v6-c-table--cell--PaddingInlineEnd);
+  }
+}
 
-        padding: var(--pf-c-table--cell--PaddingTop) var(--pf-c-table--cell--PaddingRight) var(--pf-c-table--cell--PaddingBottom) var(--pf-c-table--cell--PaddingLeft);
-    }
+.kpatches-labelgroup ul.pf-v6-c-label-group__list,
+.kpatches-labelgroup li.pf-v6-c-label-group__list-item:last-child {
+  margin-block-end: 0;
 }
 
 .pk-updates--header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    padding: 1.5rem 0 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding-block: 1.5rem 1rem;
+  padding-inline: 0;
 
-    &--actions {
-        > .pf-c-button,
-        > .btn-group {
-            margin: 5px 5px 0 0;
+  &--actions {
+    > .pf-v6-c-button,
+    > .btn-group {
+      margin-block: 5px 0;
+      margin-inline: 0 5px;
 
-            &:last-child {
-                margin-right: 0;
-            }
-        }
+      &:last-child {
+        margin-inline-end: 0;
+      }
     }
-}
-
-@media screen and (min-width: 640px) {
-    .pk-updates--header--auto {
-        justify-content: flex-start;
-    }
+  }
 }
 
 // Make header's content bold
-.pf-c-table tr:nth-child(1) td:nth-child(2) {
-    font-weight: var(--pf-global--FontWeight--bold);
+.pf-v6-c-table tr:nth-child(1) td:nth-child(2) {
+  font-weight: var(--pf-t--global--font--weight--body--bold);
 }
 
 .ct-table tr {
-    .severity-icon {
-        margin-right: var(--pf-global--spacer--xs);
+  .severity-icon {
+    margin-inline-end: var(--pf-t--global--spacer--xs);
+  }
+
+  td.changelog {
+    vertical-align: top;
+
+    * {
+      display: inline;
+      font: inherit;
+      background: inherit;
+      color: inherit;
     }
 
-    td.changelog {
-        vertical-align: top;
-
-        * {
-            display: inline;
-            font: inherit;
-            background: inherit;
-            color: inherit;
-        }
-
-        &, p {
-            max-width: 60vw;
-            margin-bottom: 0;  // counter-act <Markdown>
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
+    &, p {
+      max-inline-size: 60vw;
+      margin-block-end: 0;  // counter-act <Markdown>
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
+  }
 
-    th:last-child,
-    td.changelog:last-child {
-        text-align: left;
-    }
+  th:last-child,
+  td.changelog:last-child {
+    text-align: start;
+  }
 }
 
 .severity-critical {
-    color: #a30000;
+  color: #a30000;
 }
 
 .severity-important {
-    color: #ec7a08;
+  color: #ec7a08;
 }
 
 .severity-low {
-    color: var(--ct-color-subtle-copy);
+  color: var(--ct-color-subtle-copy);
 }
 
 div.changelog {
-    max-height: 20em;
-    overflow: auto;
-    white-space: pre-wrap;
+  max-block-size: 20em;
+  overflow: auto;
+  white-space: pre-wrap;
 }
 
 /* Hide changelog summaries in narrow widths */
 @media screen and (max-width: 80ch) {
-    table.ct-table {
-        /* Hide changelog header (there's no class) & data */
-        thead th:last-child,
-        td.changelog {
-            display: none;
-        }
+  table.ct-table {
+    /* Hide changelog header (there's no class) & data */
+    thead th:last-child,
+    td.changelog {
+      display: none;
     }
+  }
 }
 
 /* don't let the install progress bar get too wide */
 .progress-main-view {
-    max-width: 60rem;
-    margin: 10ex auto 0;
+  inline-size: 50vw;
+  max-inline-size: 60rem;
+  margin-block: 10ex 0;
+  margin-inline: auto;
+
+  @media screen and (max-width: $pf-v6-global--breakpoint--sm - 1) {
+    inline-size: 100%;
+  }
+
+  .pf-v6-l-grid {
+    align-items: end;
+  }
 }
 
 /* workaround font not supporting tabular numbers yet https://github.com/cockpit-project/cockpit/issues/15090 */
-.pf-c-progress__status {
-    min-width: 3ch;
-}
-
-/* don't let the install progress bar get too wide */
-.progress-cancel {
-    display: flex;
-    margin: 1em auto;
+.pf-v6-c-progress__status {
+  min-inline-size: 3ch;
 }
 
 /* Add some space between the spinner and the text */
 .progress-description > svg {
-    margin-right: var(--pf-global--spacer--sm);
+  margin-inline-end: var(--pf-t--global--spacer--sm);
 }
 
 .flow-list-blank-slate {
-    margin: 0 auto;
-    max-width: 69rem;
-    text-align: center;
+  margin-block: 0;
+  margin-inline: auto;
+  max-inline-size: 69rem;
+  text-align: center;
 }
 
 .flow-list {
-    padding: 0;
-    text-align: left;
-    box-sizing: border-box;
+  padding: 0;
+  text-align: start;
+  box-sizing: border-box;
 
-    li {
-        text-align: left;
-        box-sizing: border-box;
-        width: 22rem;
-        padding: 0 1ex 0 0;
-        display: inline-block;
-        overflow: hidden;
-        white-space: nowrap;
-        text-overflow: ellipsis;
-    }
+  li {
+    text-align: start;
+    box-sizing: border-box;
+    inline-size: 22rem;
+    padding-block: 0;
+    padding-inline: 0 1ex;
+    display: inline-block;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+// prevent overflowo on small screens
+.error-log {
+  max-inline-size: 100%;
 }
 
 .update-log {
-    margin: 0 auto;
-    max-width: 69rem;
-    text-align: center;
-    th {
-        text-align: left;
-        padding-right: 3ex;
-    }
-    td {
-        text-align: left;
-    }
+  text-align: center;
+
+  th {
+    text-align: start;
+    padding-inline-end: 3ex;
+  }
+
+  td {
+    text-align: start;
+  }
 }
 
 .update-log-content {
-    margin: 0 10ex;
-    height: 13em;
-    overflow-y: auto;
-}
-
-table.header-buttons {
-    margin-bottom: 20px; /* replacement for h2's margin-bottom */
-    td {
-        vertical-align: middle;
-    }
-    h2 {
-        margin: 0 4rem 0 0; /* vertical default ones break vertical alignment */
-    }
+  margin-block: 0;
+  margin-inline: 10ex;
+  block-size: 13em;
+  overflow-y: auto;
 }
 
 #auto-update-day {
-    max-width: 10rem;
+  max-inline-size: 10rem;
 }
 
 #auto-update-time {
-    max-width: 7rem;
+  max-inline-size: 7rem;
 }
 
 .auto-update-group {
-    // Add spacing between rows for when the flex items wrap
-    row-gap: var(--pf-global--spacer--sm);
+  // Add spacing between rows for when the flex items wrap
+  row-gap: var(--pf-t--global--spacer--sm);
 }
 
-.pk-updates .pf-c-description-list + div {
-    padding-top: var(--pf-global--spacer--md);
+.pk-updates .pf-v6-c-description-list + div {
+  padding-block-start: var(--pf-t--global--spacer--md);
 }
 
 .restart-services-modal-body {
-    padding: 1em 0;
+  padding-block: 1em;
+  padding-inline: 0;
 }
 
-.pf-c-content ul {
-    list-style-type: none;
+.pf-v6-c-content ul {
+  list-style-type: none;
 }
 
 .updates-history {
-    // Constrain  time's width
-    .history-time {
-        width: 0;
-        white-space: nowrap;
-    }
+  // Constrain  time's width
+  .history-time {
+    inline-size: 0;
+    white-space: nowrap;
+  }
 
-    // Fix alignment of the package count's icon
-    .list-view-pf-additional-info-item {
-        align-items: baseline;
+  // Fix alignment of the package count's icon
+  .list-view-pf-additional-info-item {
+    align-items: baseline;
 
-        > svg {
-            margin-right: 1ex;
-        }
+    > svg {
+      margin-inline-end: 1ex;
     }
+  }
 }
 
 .updates-success-table {
-    margin-bottom: 1em;
+  margin-block-end: 1em;
 }
 
 .update-success-actions > button {
-    margin: 0.25rem 0 0.25rem 0.5rem;
+  margin-block: var(--pf-t--global--spacer--xs);
+  margin-inline: var(--pf-t--global--spacer--sm) 0;
 }
 
 .update-success-table-title {
-    padding-left: 0.5em;
+  padding-inline-start: var(--pf-t--global--spacer--sm);
 }
 
 .cockpit-update-warning {
-    margin-right: 1rem;
+  margin-inline-end: var(--pf-t--global--spacer--md);
 }
 
 .cockpit-update-warning-icon {
-    margin-right: 0.5rem;
+  margin-inline-end: var(--pf-t--global--spacer--sm);
 }
 
+// TODO @Venefilyn: Cleanup and remove
+// Alerts no longer need yellow background
 .cockpit-update-warning-text {
-    color: var(--pf-global--warning-color--200);
+  color: var(--pf-t--global--text--color--regular);
 }
 
 .autoupdates-card-error {
-    margin-bottom: var(--pf-global--spacer--md);
+  margin-block-end: var(--pf-t--global--spacer--md);
 }
 
+// TODO @Venefilyn: Can be replaced with normal icon now
 .ct-info-circle {
-    color: var(--pf-global--info-color--100);
+  color: var(--pf-t--global--icon--color--status--info--default);
 }

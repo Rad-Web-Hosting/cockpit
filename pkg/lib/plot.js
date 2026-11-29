@@ -1,20 +1,6 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2014 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from 'cockpit';
@@ -200,7 +186,7 @@ class Metrics_stacked_instances_series extends Metrics_series {
         if (this.instances[name])
             return;
 
-        const instance_data = Object.assign({ selector: selector }, this.options);
+        const instance_data = Object.assign({ selector }, this.options);
         const factor = this.desc.factor || 1;
         const threshold = this.desc.threshold || 0;
         const last = this.last_instance;
@@ -302,7 +288,7 @@ class Plot {
         const beg = -Math.ceil((x_range_seconds * 1000 + x_offset) / this.interval);
         const end = -Math.floor(x_offset / this.interval);
 
-        if (this.grid && this.grid.interval == this.interval) {
+        if (this.grid && this.grid.interval === this.interval) {
             this.grid.move(beg, end);
         } else {
             if (this.grid)
@@ -504,7 +490,7 @@ class SinglePlotState {
             // whole thing (because of limitations of Metrics_stacked_instances_series above).
             // So we do that, but only when there is at least one instance
             // that needs to be removed.  That avoids a lot of events and React warnings.
-            if (Object.keys(this._stacked_instances_series.instances).some(old => insts.indexOf(old) == -1))
+            if (Object.keys(this._stacked_instances_series.instances).some(old => insts.indexOf(old) === -1))
                 this._stacked_instances_series.clear_instances();
         }
 

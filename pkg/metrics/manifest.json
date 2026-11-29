@@ -1,8 +1,4 @@
 {
-    "requires": {
-        "cockpit": "137"
-    },
-
     "parent": {
         "component": "system",
         "docs": [
@@ -11,5 +7,13 @@
                 "url": "https://pcp.readthedocs.io/en/latest/"
             }
         ]
+    },
+
+    "config": {
+        "redis_package": {
+            "arch": "valkey",
+            "fedora": "valkey",
+            "platform:el10": "valkey"
+        }
     }
 }

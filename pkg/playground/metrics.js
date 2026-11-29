@@ -1,13 +1,14 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 
-import '../lib/patternfly/patternfly-4-cockpit.scss';
+import '../lib/patternfly/patternfly-6-cockpit.scss';
 
 const metrics = [{ name: "block.device.read" }];
 
 const channel = cockpit.channel({
     payload: "metrics1",
     source: "internal",
-    metrics: metrics,
+    metrics,
     interval: 1000
 });
 

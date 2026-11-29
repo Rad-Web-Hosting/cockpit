@@ -1,30 +1,20 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2021 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import React, { useContext, useEffect, useState } from 'react';
 import cockpit from 'cockpit';
+import { getPackageManager } from "packagemanager";
 
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { Checkbox } from "@patternfly/react-core/dist/esm/components/Checkbox/index.js";
+import { Form, FormGroup } from "@patternfly/react-core/dist/esm/components/Form/index.js";
 import {
-    Button, Checkbox, Form, FormGroup, Modal,
-    Select, SelectOption, SelectVariant,
-    Stack, TextInput
-} from '@patternfly/react-core';
+    Modal, ModalBody, ModalFooter, ModalHeader
+} from '@patternfly/react-core/dist/esm/components/Modal/index.js';
+import { Stack } from "@patternfly/react-core/dist/esm/layouts/Stack/index.js";
+import { TextInput } from "@patternfly/react-core/dist/esm/components/TextInput/index.js";
 
 import { BondDialog, getGhostSettings as getBondGhostSettings } from './bond.jsx';
 import { BridgeDialog, getGhostSettings as getBridgeGhostSettings } from './bridge.jsx';
@@ -33,10 +23,15 @@ import { IpSettingsDialog } from './ip-settings.jsx';
 import { TeamDialog, getGhostSettings as getTeamGhostSettings } from './team.jsx';
 import { TeamPortDialog } from './teamport.jsx';
 import { VlanDialog, getGhostSettings as getVlanGhostSettings } from './vlan.jsx';
+import { WireGuardDialog, getWireGuardGhostSettings } from './wireguard.jsx';
 import { MtuDialog } from './mtu.jsx';
 import { MacDialog } from './mac.jsx';
 import { ModalError } from 'cockpit-components-inline-notification.jsx';
 import { ModelContext } from './model-context.jsx';
+import { useDialogs } from "dialogs.jsx";
+import { install_dialog } from "cockpit-components-install-dialog.jsx";
+import { read_os_release } from "os-release.js";
+import { TypeaheadSelect } from "cockpit-components-typeahead-select";
 
 import {
     apply_group_member,
@@ -46,82 +41,74 @@ import {
     settings_applier,
     show_unexpected_error,
 } from './interfaces.js';
+import { isNonPersistentMultiCon } from './utils.js';
 
 const _ = cockpit.gettext;
+// nm-dbus-interface.h
+const NM_CAPABILITY_TEAM = 1;
 
 export const MacMenu = ({ idPrefix, model, mac, setMAC }) => {
-    const [isOpen, setIsOpen] = useState(false);
     const [optionsMap, setOptionsMap] = useState([]);
 
     useEffect(() => {
-        const optionsMapInit = [];
-
+        // Find all macs and the interfaces that use them.
+        const macs = {};
         model.list_interfaces().forEach(iface => {
             if (iface.Device && iface.Device.HwAddress && iface.Device.HwAddress !== "00:00:00:00:00:00") {
-                optionsMapInit.push({
-                    toString: () => cockpit.format("$0 ($1)", iface.Device.HwAddress, iface.Name),
-                    value: iface.Device.HwAddress
-                });
+                if (!macs[iface.Device.HwAddress])
+                    macs[iface.Device.HwAddress] = [];
+                macs[iface.Device.HwAddress].push(iface.Name);
             }
         });
+
+        const optionsMapInit = [];
+        Object.keys(macs).sort().forEach(mac => {
+            optionsMapInit.push({
+                content: cockpit.format("$0 ($1)", mac, macs[mac].join(", ")),
+                value: mac,
+            });
+        });
+
         optionsMapInit.push(
-            { toString: () => _("Permanent"), value: "permanent" },
-            { toString: () => _("Preserve"), value: "preserve" },
-            { toString: () => _("Random"), value: "random" },
-            { toString: () => _("Stable"), value: "stable" },
+            { content: _("Permanent"), value: "permanent" },
+            { content: _("Preserve"), value: "preserve" },
+            { content: _("Random"), value: "random" },
+            { content: _("Stable"), value: "stable" },
         );
         setOptionsMap(optionsMapInit);
     }, [model]);
 
     const clearSelection = () => {
         setMAC(undefined);
-        setIsOpen(false);
     };
 
     const onSelect = (_, selection) => {
-        if (typeof selection == 'object')
-            setMAC(selection.value);
-        else
-            setMAC(selection);
-        setIsOpen(false);
-    };
-
-    const onCreateOption = newValue => {
-        setOptionsMap([...optionsMap, { value: newValue, toString: () => newValue }]);
+        setMAC(selection);
     };
 
     return (
-        <Select createText={_("Use")}
-                isCreatable
-                isOpen={isOpen}
-                menuAppendTo={() => document.body}
-                onClear={clearSelection}
-                onCreateOption={onCreateOption}
-                onSelect={onSelect}
-                onToggle={value => setIsOpen(value)}
-                selections={optionsMap.find(option => option.value == mac)}
-                variant={SelectVariant.typeahead}
-                toggleId={idPrefix + "-mac-input"}
-        >
-            {optionsMap.map((option, index) => (
-                <SelectOption key={index}
-                              value={option}
-                />
-            ))}
-        </Select>
+        <TypeaheadSelect toggleProps={{ id: idPrefix + "-mac-input" }}
+                         isScrollable
+                         placeholder=""
+                         isCreatable
+                         createOptionMessage={val => cockpit.format(_("Use $0"), val)}
+                         onClearSelection={clearSelection}
+                         onSelect={onSelect}
+                         selected={mac}
+                         selectOptions={optionsMap} />
     );
 };
 
 export const MemberInterfaceChoices = ({ idPrefix, memberChoices, setMemberChoices, model, group }) => {
     return (
-        <Stack hasGutter id={idPrefix + "-interface-members-list"}>
+        <Stack id={idPrefix + "-interface-members-list"}>
             {Object.keys(memberChoices).map((iface, idx) => (
                 <Checkbox data-iface={iface}
                           id={idPrefix + "-interface-members-" + iface}
                           isChecked={memberChoices[iface]}
                           key={iface}
                           label={iface}
-                          onChange={checked => setMemberChoices({ ...memberChoices, [iface]: checked })}
+                          onChange={(_event, checked) => setMemberChoices({ ...memberChoices, [iface]: checked })}
                 />
             ))}
         </Stack>
@@ -131,61 +118,43 @@ export const MemberInterfaceChoices = ({ idPrefix, memberChoices, setMemberChoic
 export const Name = ({ idPrefix, iface, setIface }) => {
     return (
         <FormGroup fieldId={idPrefix + "-interface-name-input"} label={_("Name")}>
-            <TextInput id={idPrefix + "-interface-name-input"} value={iface} onChange={setIface} />
+            <TextInput id={idPrefix + "-interface-name-input"} value={iface} onChange={(_event, value) => setIface(value)} />
         </FormGroup>
     );
 };
 
-export const NetworkModal = ({ dialogError, help, idPrefix, setIsOpen, title, onSubmit, children, isFormHorizontal }) => {
+export const NetworkModal = ({ dialogError, help, idPrefix, title, onSubmit, children, isFormHorizontal, isCreateDialog, submitDisabled = false }) => {
+    const Dialogs = useDialogs();
+
     return (
         <Modal id={idPrefix + "-dialog"} position="top" variant="medium"
             isOpen
-            help={help}
-            onClose={() => setIsOpen(false)}
-            title={title}
-            footer={
-                <>
-                    <Button variant='primary' id={idPrefix + "-apply"} onClick={onSubmit}>
-                        {_("Apply")}
-                    </Button>
-                    <Button variant='link' id={idPrefix + "-cancel"} onClick={() => setIsOpen(false)}>
-                        {_("Cancel")}
-                    </Button>
-                </>
-            }
+            onClose={Dialogs.close}
         >
-            <Form id={idPrefix + "-body"} onSubmit={onSubmit} isHorizontal={isFormHorizontal !== false}>
-                {dialogError && <ModalError id={idPrefix + "-error"} dialogError={_("Failed to apply settings")} dialogErrorDetail={dialogError} />}
-                {children}
-            </Form>
+            <ModalHeader title={title} help={help} />
+            <ModalBody>
+                <Form id={idPrefix + "-body"} onSubmit={onSubmit} isHorizontal={isFormHorizontal !== false}>
+                    {dialogError && <ModalError id={idPrefix + "-error"} dialogError={_("Failed to save settings")} dialogErrorDetail={dialogError} />}
+                    {children}
+                </Form>
+            </ModalBody>
+            <ModalFooter>
+                <Button variant='primary' id={idPrefix + "-save"} onClick={onSubmit} isDisabled={submitDisabled}>
+                    {isCreateDialog ? _("Add") : _("Save")}
+                </Button>
+                <Button variant='link' id={idPrefix + "-cancel"} onClick={Dialogs.close}>
+                    {_("Cancel")}
+                </Button>
+            </ModalFooter>
         </Modal>
     );
 };
 
 export const NetworkAction = ({ buttonText, iface, connectionSettings, type }) => {
-    const [isOpen, setIsOpen] = useState(false);
-    const [showAddTeam, setShowAddTeam] = useState(undefined);
+    const Dialogs = useDialogs();
     const model = useContext(ModelContext);
 
-    useEffect(() => {
-        if (type != "team")
-            return;
-
-        /* HACK - hide "Add team" if it doesn't work due to missing bits
-         * https://bugzilla.redhat.com/show_bug.cgi?id=1375967
-         * We need both the plugin and teamd
-         */
-        cockpit.script("test -f /usr/bin/teamd && " +
-                       "( test -f /usr/lib*/NetworkManager/libnm-device-plugin-team.so || " +
-                       "  test -f /usr/lib*/NetworkManager/*/libnm-device-plugin-team.so || " +
-                       "  test -f /usr/lib/*-linux-gnu/NetworkManager/libnm-device-plugin-team.so || " +
-                       "  test -f /usr/lib/*-linux-gnu/NetworkManager/*/libnm-device-plugin-team.so)",
-                       { err: "ignore" })
-                .then(() => setShowAddTeam(true))
-                .fail(() => setShowAddTeam(false));
-    }, [type]);
-
-    if (type == "team" && !showAddTeam)
+    if (type === "team" && !model.get_manager().Capabilities.includes(NM_CAPABILITY_TEAM))
         return null;
 
     const con = iface && iface.MainConnection;
@@ -206,52 +175,92 @@ export const NetworkAction = ({ buttonText, iface, connectionSettings, type }) =
 
     let settings = connectionSettings;
     if (!settings) {
-        if (type == 'bond') settings = getBondGhostSettings({ newIfaceName });
-        if (type == 'vlan') settings = getVlanGhostSettings();
-        if (type == 'team') settings = getTeamGhostSettings({ newIfaceName });
-        if (type == 'bridge') settings = getBridgeGhostSettings({ newIfaceName });
+        if (type === 'bond') settings = getBondGhostSettings({ newIfaceName });
+        if (type === 'vlan') settings = getVlanGhostSettings();
+        if (type === 'team') settings = getTeamGhostSettings({ newIfaceName });
+        if (type === 'bridge') settings = getBridgeGhostSettings({ newIfaceName });
+        if (type === 'wg') settings = getWireGuardGhostSettings({ newIfaceName });
     }
 
-    const properties = { connection: con, dev, setIsOpen, settings };
+    const properties = { connection: con, dev, settings };
+
+    async function resolveDeps(type) {
+        if (type === 'wg') {
+            try {
+                await cockpit.script("command -v wg");
+            } catch {
+                const os_release = await read_os_release();
+
+                try {
+                    await getPackageManager();
+                    // RHEL 8 does not have wireguard-tools
+                    if (os_release.PLATFORM_ID !== "platform:el8")
+                        await install_dialog("wireguard-tools");
+                } catch (exc) {
+                    console.log("no package manager support");
+                }
+            }
+        }
+    }
+
+    function show() {
+        let dlg = null;
+        if (type === 'bond')
+            dlg = <BondDialog {...properties} />;
+        else if (type === 'vlan')
+            dlg = <VlanDialog {...properties} />;
+        else if (type === 'team')
+            dlg = <TeamDialog {...properties} />;
+        else if (type === 'bridge')
+            dlg = <BridgeDialog {...properties} />;
+        else if (type === 'wg')
+            dlg = <WireGuardDialog {...properties} />;
+        else if (type === 'mtu')
+            dlg = <MtuDialog {...properties} />;
+        else if (type === 'mac')
+            dlg = <MacDialog {...properties} />;
+        else if (type === 'teamport')
+            dlg = <TeamPortDialog {...properties} />;
+        else if (type === 'bridgeport')
+            dlg = <BridgePortDialog {...properties} />;
+        else if (type === 'ipv4')
+            dlg = <IpSettingsDialog topic="ipv4" {...properties} />;
+        else if (type === 'ipv6')
+            dlg = <IpSettingsDialog topic="ipv6" {...properties} />;
+
+        if (dlg)
+            resolveDeps(type)
+                    .then(() => Dialogs.show(dlg))
+                    .catch(err => console.error("NetworkAction Dialog failed:", err)); // not-covered: OS error
+    }
 
     return (
-        <>
-            <Button id={"networking-" + (!iface ? "add-" : "edit-") + type}
-                    isInline={!!iface}
-                    onClick={syn_click(model, setIsOpen, true)}
-                    variant={!iface ? "secondary" : "link"}>
-                {buttonText || _("edit")}
-            </Button>
-            {isOpen && type == 'bond' ? <BondDialog {...properties} /> : null}
-            {isOpen && type == 'vlan' ? <VlanDialog {...properties} /> : null}
-            {isOpen && type == 'team' ? <TeamDialog {...properties} /> : null}
-            {isOpen && type == 'bridge' ? <BridgeDialog {...properties} /> : null}
-            {isOpen && type == 'mtu' ? <MtuDialog {...properties} /> : null}
-            {isOpen && type == 'mac' ? <MacDialog {...properties} /> : null}
-            {isOpen && type == 'teamport' ? <TeamPortDialog {...properties} /> : null}
-            {isOpen && type == 'bridgeport' ? <BridgePortDialog {...properties} /> : null}
-            {isOpen && type == 'ipv4' ? <IpSettingsDialog topic="ipv4" {...properties} /> : null}
-            {isOpen && type == 'ipv6' ? <IpSettingsDialog topic="ipv6" {...properties} /> : null}
-        </>
+        <Button id={"networking-" + (!iface ? "add-" : "edit-") + type}
+                isInline={!!iface}
+                onClick={syn_click(model, show)}
+                variant={!iface ? "secondary" : "link"}>
+            {buttonText || _("edit")}
+        </Button>
     );
 };
 
 function reactivateConnection({ con, dev }) {
     if (con.Settings.connection.interface_name &&
-        con.Settings.connection.interface_name != dev.Interface) {
-        return dev.disconnect().then(function () { return con.activate(null, null) })
-                .fail(show_unexpected_error);
+        con.Settings.connection.interface_name !== dev.Interface) {
+        return dev.disconnect()
+                .then(() => con.activate(null, null))
+                .catch(show_unexpected_error);
     } else {
         return con.activate(dev, null)
-                .fail(show_unexpected_error);
+                .catch(show_unexpected_error);
     }
 }
 
-export const dialogApply = ({ model, dev, connection, members, membersInit, settings, setDialogError, setIsOpen }) => {
+export const dialogSave = ({ model, dev, connection, members, membersInit, settings, setDialogError, onClose }) => {
     const apply_settings = settings_applier(model, dev, connection);
-    const iface = settings.connection.interface_name;
+    const iface = settings.connection.interface_name ?? dev?.Interface;
     const type = settings.connection.type;
-    const membersChanged = members ? Object.keys(membersInit).some(iface => membersInit[iface] != members[iface]) : false;
+    const membersChanged = members ? Object.keys(membersInit).some(iface => membersInit[iface] !== members[iface]) : false;
 
     model.set_operation_in_progress(true);
 
@@ -265,11 +274,14 @@ export const dialogApply = ({ model, dev, connection, members, membersInit, sett
                                  type)
             : apply_settings(settings))
                 .then(() => {
-                    setIsOpen(false);
-                    if (connection)
+                    onClose();
+                    if (connection && iface)
                         cockpit.location.go([iface]);
-                    if (connection && dev && dev.ActiveConnection && dev.ActiveConnection.Connection === connection)
+                    else if (!connection && iface)
+                        return model.synchronize().then(() => cockpit.location.go([iface]));
+                    if (connection && dev?.ActiveConnection?.Connection === connection && !isNonPersistentMultiCon(connection)) {
                         return reactivateConnection({ con: connection, dev });
+                    }
                 })
                 .catch(ex => setDialogError(typeof ex === 'string' ? ex : ex.message))
                 .then(() => model.set_operation_in_progress(false));
@@ -277,21 +289,25 @@ export const dialogApply = ({ model, dev, connection, members, membersInit, sett
     if (connection) {
         with_settings_checkpoint(model, modify,
                                  {
-                                     ...(type != 'vlan' && {
+                                     ...(type !== 'vlan' && {
                                          devices: (membersChanged ? [] : connection_devices(connection))
                                      }),
-                                     hack_does_add_or_remove: type == 'vlan' || membersChanged,
+                                     hack_does_add_or_remove: type === 'vlan' || membersChanged || isNonPersistentMultiCon(connection),
                                      rollback_on_failure: type !== 'vlan' && membersChanged
                                  });
     } else {
-        with_checkpoint(
-            model,
-            modify,
-            {
-                fail_text: cockpit.format(_("Creating this $0 will break the connection to the server, and will make the administration UI unavailable."), type == 'vlan' ? 'VLAN' : type),
-                anyway_text: _("Create it"),
-                hack_does_add_or_remove: true,
-                rollback_on_failure: type != 'vlan',
-            });
+        try {
+            with_checkpoint(
+                model,
+                modify,
+                {
+                    fail_text: cockpit.format(_("Creating this $0 will break the connection to the server, and will make the administration UI unavailable."), type === 'vlan' ? 'VLAN' : type),
+                    anyway_text: _("Create it"),
+                    hack_does_add_or_remove: true,
+                    rollback_on_failure: type !== 'vlan',
+                });
+        } catch (e) {
+            setDialogError(typeof e === 'string' ? e : e.message);
+        }
     }
 };

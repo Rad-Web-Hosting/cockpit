@@ -1,20 +1,6 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2018 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 /* STORAGE DIALOGS
@@ -217,33 +203,38 @@
 import cockpit from "cockpit";
 
 import React, { useState } from "react";
-import {
-    Alert,
-    FormSelect, FormSelectOption,
-    Button,
-    Checkbox,
-    DataList, DataListItem, DataListCheck, DataListItemRow, DataListItemCells, DataListCell,
-    Form, FormGroup,
-    Grid, GridItem,
-    Radio,
-    Select as TypeAheadSelect, SelectOption, SelectVariant,
-    Slider,
-    Spinner, Split,
-    TextInput as TextInputPF4,
-    Popover,
-    HelperText, HelperTextItem,
-    List, ListItem
-} from "@patternfly/react-core";
-import { ExclamationTriangleIcon, InfoIcon, HelpIcon } from "@patternfly/react-icons";
+import { Alert } from "@patternfly/react-core/dist/esm/components/Alert/index.js";
+import { FormSelect, FormSelectOption } from "@patternfly/react-core/dist/esm/components/FormSelect/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { Checkbox } from "@patternfly/react-core/dist/esm/components/Checkbox/index.js";
+import { DataList, DataListCell, DataListCheck, DataListItem, DataListItemCells, DataListItemRow } from "@patternfly/react-core/dist/esm/components/DataList/index.js";
+import { Form, FormGroup } from "@patternfly/react-core/dist/esm/components/Form/index.js";
+import { Grid, GridItem } from "@patternfly/react-core/dist/esm/layouts/Grid/index.js";
+import { Radio } from "@patternfly/react-core/dist/esm/components/Radio/index.js";
+import { Slider } from "@patternfly/react-core/dist/esm/components/Slider/index.js";
+import { Spinner } from "@patternfly/react-core/dist/esm/components/Spinner/index.js";
+import { Split } from "@patternfly/react-core/dist/esm/layouts/Split/index.js";
+import { TextInput as TextInputPF4 } from "@patternfly/react-core/dist/esm/components/TextInput/index.js";
+import { Popover } from "@patternfly/react-core/dist/esm/components/Popover/index.js";
+import { HelperText, HelperTextItem } from "@patternfly/react-core/dist/esm/components/HelperText/index.js";
+import { List, ListItem } from "@patternfly/react-core/dist/esm/components/List/index.js";
+import { ExclamationTriangleIcon, InfoIcon, HelpIcon, EyeIcon, EyeSlashIcon } from "@patternfly/react-icons";
+import { InputGroup } from "@patternfly/react-core/dist/esm/components/InputGroup/index.js";
+import { Table, Tbody, Tr, Td } from '@patternfly/react-table';
 
+import { TypeaheadSelect } from "cockpit-components-typeahead-select";
 import { show_modal_dialog, apply_modal_dialog } from "cockpit-components-dialog.jsx";
 import { ListingTable } from "cockpit-components-table.jsx";
+import { FormHelper } from "cockpit-components-form-helper";
 
-import { fmt_size, block_name, format_size_and_text, format_delay, for_each_async, decode_filename } from "./utils.js";
+import {
+    decode_filename, fmt_size, block_name, format_size_and_text, format_delay, for_each_async, get_byte_units,
+    BTRFS_TOOL_MOUNT_PATH
+} from "./utils.js";
 import { fmt_to_fragments } from "utils.jsx";
 import client from "./client.js";
 
-import "@patternfly/patternfly/components/HelperText/helper-text.css";
+import fsys_is_empty_sh from "./fsys-is-empty.sh";
 
 const _ = cockpit.gettext;
 
@@ -253,11 +244,11 @@ function make_rows(fields, values, errors, onChange) {
 }
 
 function is_visible(field, values) {
-    return !field.options || field.options.visible == undefined || field.options.visible(values);
+    return !field.options || field.options.visible === undefined || field.options.visible(values);
 }
 
-const Row = ({ field, values, errors, onChange }) => {
-    const { tag, title, options } = field;
+const Field = ({ field, values, errors, onChange }) => {
+    const { tag, options } = field;
 
     if (!is_visible(field, values))
         return null;
@@ -271,12 +262,33 @@ const Row = ({ field, values, errors, onChange }) => {
         onChange(tag);
     }
 
-    const field_elts = field.render(values[tag], change, validated, error);
-    const nested_elts = (options && options.nested_fields
-        ? make_rows(options.nested_fields, values, errors, onChange)
-        : []);
+    return (
+        <>
+            {field.render(values[tag], change, validated, error)}
+            <FormHelper helperText={explanation} helperTextInvalid={validated && error} />
+        </>);
+};
 
-    if (title || title == "") {
+const Row = ({ field, values, errors, onChange }) => {
+    const { title, options } = field;
+
+    if (!is_visible(field, values))
+        return null;
+
+    const field_elts = <Field field={field} values={values} errors={errors} onChange={onChange} />;
+    let nested_elts = [];
+    if (options && options.nested_fields) {
+        if (field.is_group)
+            nested_elts = options.nested_fields.map(f => <Field key={f.tag}
+                                                                field={f}
+                                                                values={values}
+                                                                errors={errors}
+                                                                onChange={onChange} />);
+        else
+            nested_elts = make_rows(options.nested_fields, values, errors, onChange);
+    }
+
+    if (title || title === "") {
         let titleLabel = title;
 
         if (options.widest_title)
@@ -287,16 +299,14 @@ const Row = ({ field, values, errors, onChange }) => {
                 </>
             );
         return (
-            <FormGroup label={titleLabel} validated={validated}
-                       helperTextInvalid={error} helperText={explanation} hasNoPaddingTop={field.hasNoPaddingTop}>
+            <FormGroup label={titleLabel} hasNoPaddingTop={field.hasNoPaddingTop}>
                 { field_elts }
                 { nested_elts }
             </FormGroup>
         );
     } else if (!field.bare) {
         return (
-            <FormGroup validated={validated}
-                       helperTextInvalid={error} helperText={explanation} hasNoPaddingTop={field.hasNoPaddingTop}>
+            <FormGroup hasNoPaddingTop={field.hasNoPaddingTop}>
                 { field_elts }
                 { nested_elts }
             </FormGroup>
@@ -308,7 +318,7 @@ const Row = ({ field, values, errors, onChange }) => {
 const Body = ({ body, teardown, fields, values, errors, isFormHorizontal, onChange }) => {
     let error_alert = null;
 
-    if (errors && errors.toString() != "[object Object]") {
+    if (errors && errors.toString() !== "[object Object]") {
         // This is a global error from a failed action
         error_alert = <Alert variant='danger' isInline title={errors.toString()} />;
         errors = null;
@@ -329,6 +339,19 @@ const Body = ({ body, teardown, fields, values, errors, isFormHorizontal, onChan
     );
 };
 
+const ExtraConfirmation = ({ text, onChange }) => {
+    const [confirmed, setConfirmed] = useState(false);
+
+    return (
+        <Checkbox isChecked={confirmed}
+                  id="dialog-confirm"
+                  label={text}
+                  onChange={(_, val) => {
+                      setConfirmed(val);
+                      onChange(val);
+                  }} />);
+};
+
 function flatten_fields(fields) {
     return fields.reduce(
         (acc, val) => acc.concat([val]).concat(val.options && val.options.nested_fields
@@ -341,6 +364,9 @@ export const dialog_open = (def) => {
     const nested_fields = def.Fields || [];
     const fields = flatten_fields(nested_fields);
     const values = { };
+    let confirmation = null;
+    let confirmed = false;
+    let errors = null;
 
     fields.forEach(f => { values[f.tag] = f.initial_value });
 
@@ -349,26 +375,27 @@ export const dialog_open = (def) => {
     // Body component maybe, but we also want the values up here so
     // that we can pass them to validate and the action function.
 
-    const update = (errors, trigger) => {
-        if (def.update)
-            def.update(self, values, trigger);
-        dlg.setProps(props(errors));
+    const update = () => {
+        dlg.setProps(props());
     };
 
-    const props = (errors) => {
-        const title = (def.Action && (def.Action.Danger || def.Action.DangerButton)
-            ? <><ExclamationTriangleIcon className="ct-icon-exclamation-triangle" /> {def.Title}</>
-            : def.Title);
+    const props = () => {
         return {
             id: "dialog",
-            title: title,
+            title: def.Title,
+            titleIconVariant: (def.Action && (def.Action.Danger || def.Action.DangerButton)) ? "warning" : null,
             body: <Body body={def.Body}
                         teardown={def.Teardown}
                         fields={nested_fields}
                         values={values}
                         errors={errors}
                         isFormHorizontal={def.isFormHorizontal}
-                        onChange={trigger => update(null, trigger)} />
+                        onChange={trigger => {
+                            errors = null;
+                            if (def.update)
+                                def.update(self, values, trigger);
+                            update();
+                        }} />
         };
     };
 
@@ -376,81 +403,146 @@ export const dialog_open = (def) => {
         dlg.setFooterProps(footer_props(running_title, running_promise));
     };
 
+    function run_action(progress_callback, variant) {
+        const func = () => {
+            return validate(variant)
+                    .then(validated_values => {
+                        const visible_values = { variant };
+                        fields.forEach(f => {
+                            if (is_visible(f, values))
+                                visible_values[f.tag] = validated_values[f.tag];
+                        });
+                        if (def.Action.wrapper)
+                            return def.Action.wrapper(visible_values, progress_callback,
+                                                      def.Action.action);
+                        else
+                            return def.Action.action(visible_values, progress_callback);
+                    })
+                    .catch(errs => {
+                        if (errs && errs.toString() !== "[object Object]") {
+                        // Log errors from failed actions, for debugging and
+                        // to allow the test suite to catch known issues.
+                            console.warn(errs.toString());
+                        }
+                        errors = errs;
+                        update();
+                        update_footer();
+                        return Promise.reject();
+                    });
+        };
+        return client.run(func);
+    }
+
     const footer_props = (running_title, running_promise) => {
-        let actions = [];
-        if (def.Action) {
-            actions = [
-                {
-                    caption: def.Action.Title,
-                    style: (def.Action.Danger || def.Action.DangerButton) ? "danger" : "primary",
-                    disabled: running_promise != null,
-                    clicked: function (progress_callback) {
-                        const func = () => {
-                            return validate()
-                                    .then(() => {
-                                        const visible_values = { };
-                                        fields.forEach(f => {
-                                            if (is_visible(f, values))
-                                                visible_values[f.tag] = values[f.tag];
-                                        });
-                                        if (def.Action.wrapper)
-                                            return def.Action.wrapper(visible_values, progress_callback,
-                                                                      def.Action.action);
-                                        else
-                                            return def.Action.action(visible_values, progress_callback);
-                                    })
-                                    .catch(errors => {
-                                        if (errors && errors.toString() != "[object Object]") {
-                                            // Log errors from failed actions, for debugging and
-                                            // to allow the test suite to catch known issues.
-                                            console.warn(errors.toString());
-                                        }
-                                        update(errors, null);
-                                        return Promise.reject();
-                                    });
-                        };
-                        return client.run(func);
-                    }
-                }
-            ];
+        const actions = [];
+
+        function add_action(variant) {
+            actions.push({
+                caption: variant.Title,
+                style: actions.length === 0 ? "primary" : "secondary",
+                danger: def.Action.Danger || def.Action.DangerButton,
+                disabled: (running_promise != null ||
+                           (def.Action.disable_on_error &&
+                            errors && errors.toString() !== "[object Object]") ||
+                           (confirmation && !confirmed)),
+                clicked: progress_callback => run_action(progress_callback, variant.tag),
+            });
         }
 
-        const extra = (
-            <div>
-                { def.Action && def.Action.Danger
-                    ? <HelperText><HelperTextItem variant="error">{def.Action.Danger} </HelperTextItem></HelperText>
-                    : null
+        if (def.Action) {
+            if (def.Action.Title) {
+                add_action({
+                    Title: def.Action.Title,
+                    tag: null,
+                });
+            }
+
+            if (def.Action.Variants) {
+                for (const v of def.Action.Variants) {
+                    add_action(v);
                 }
-            </div>);
+            }
+        }
+
+        let extra = null;
+        if (confirmation) {
+            extra = <ExtraConfirmation text={confirmation}
+                                       onChange={val => {
+                                           confirmed = val;
+                                           update_footer();
+                                       }} />;
+        } else if (def.Action && def.Action.Danger) {
+            extra = (
+                <div>
+                    <HelperText><HelperTextItem variant="error">{def.Action.Danger} </HelperTextItem></HelperText>
+                </div>);
+        }
 
         return {
             idle_message: (running_promise
                 ? <>
                     <span>{running_title}</span>
-                    <Spinner isSVG className="dialog-wait-ct-spinner" size="md" />
+                    <Spinner className="dialog-wait-ct-spinner" size="md" />
                 </>
                 : null),
             extra_element: extra,
-            actions: actions,
+            actions,
             cancel_button: def.Action ? {} : { text: _("Close"), variant: "secondary" }
         };
     };
 
-    const validate = () => {
+    const validate = (variant) => {
+        // The validation functions sometimes change the dialog values
+        // for the benefit of the action functions. For example, a
+        // SizeSlider will convert from "text plus unit" to a numeric
+        // value during validation.
+        //
+        // However, if the action fails, we don't want the values in
+        // the dialog to change.  The SizeSlider would convert back
+        // from a numeric value to "text plus unit", for example, and
+        // that conversion might change what the user had type.
+        //
+        // So we make a copy of the dialog state and let the validate
+        // and action functions work with that.
+        //
+        const validated_values = { ...values };
+
         return Promise.all(fields.map(f => {
             if (is_visible(f, values) && f.options && f.options.validate)
-                return f.options.validate(values[f.tag], values);
+                return f.options.validate(validated_values[f.tag], validated_values, variant);
             else
                 return null;
         })).then(results => {
             const errors = { };
-            fields.forEach((f, i) => { if (results[i]) errors[f.tag] = results[i]; });
+            let scrolled = false;
+            fields.forEach((f, i) => {
+                if (results[i]) {
+                    if (!scrolled) {
+                        show_field(f.tag);
+                        scrolled = true;
+                    }
+                    errors[f.tag] = results[i];
+                }
+            });
             if (Object.keys(errors).length > 0)
                 return Promise.reject(errors);
+            return validated_values;
         });
     };
 
-    const dlg = show_modal_dialog(props(null), footer_props(null, null));
+    const dlg = show_modal_dialog(props(), footer_props(null, null));
+
+    function show_field(tag) {
+        function scroll() {
+            const field_element = document.querySelector('#dialog [data-field="' + tag + '"]');
+            if (field_element)
+                field_element.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        // By the time show_field is called from the "update"
+        // callback, newly visible fields don't exist yet in the
+        // DOM, so delay the scrolling a bit.
+        window.setTimeout(scroll, 10);
+    }
 
     const self = {
         run: (title, promise) => {
@@ -459,43 +551,72 @@ export const dialog_open = (def) => {
                 () => {
                     update_footer(null, null);
                 },
-                (errors) => {
-                    if (errors)
-                        update(errors, null);
+                (errs) => {
+                    if (errs) {
+                        errors = errs;
+                        update();
+                    }
                     update_footer(null, null);
                 });
         },
 
         set_values: (new_vals) => {
             Object.assign(values, new_vals);
-            update(null, null);
+            update();
+        },
+
+        get_value: (tag) => {
+            return values[tag];
+        },
+
+        update_actions: (new_actions) => {
+            Object.assign(def.Action, new_actions);
+            update_footer(null, null);
         },
 
         set_nested_values: (key, new_vals) => {
             const updated = values[key];
             Object.assign(updated, new_vals);
             values[key] = updated;
-            update(null, null);
+            update();
+        },
+
+        get_options: (tag) => {
+            for (const f of fields) {
+                if (f.tag === tag) {
+                    return f.options;
+                }
+            }
         },
 
         set_options: (tag, new_options) => {
             fields.forEach(f => {
-                if (f.tag == tag) {
+                if (f.tag === tag) {
                     Object.assign(f.options, new_options);
-                    update(null, null);
+                    update();
                 }
             });
         },
 
         set_attribute: (name, value) => {
             def[name] = value;
-            update(null, null);
+            update();
         },
 
         add_danger: (danger) => {
             def.Action.Danger = <>{def.Action.Danger} {danger}</>;
-            update(null, null);
+            update();
         },
+
+        need_confirmation: (conf) => {
+            confirmation = conf;
+            confirmed = false;
+            def.Action.Danger = null;
+            def.Action.DangerButton = true;
+            update_footer();
+        },
+
+        show_field,
 
         close: () => {
             dlg.footerProps.dialog_done();
@@ -520,9 +641,9 @@ export const dialog_open = (def) => {
 
 export const TextInput = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: options.value || "",
 
         render: (val, change, validated) =>
@@ -531,76 +652,84 @@ export const TextInput = (tag, title, options) => {
                           aria-label={title}
                           value={val}
                           isDisabled={options.disabled}
-                          onChange={change} />
+                          onChange={(_event, value) => change(value)} />
     };
+};
+
+const PassInputElement = ({ tag, title, options, val, change, validated }) => {
+    const [show, setShow] = useState(false);
+
+    return (
+        <InputGroup>
+            <TextInputPF4 data-field={tag} data-field-type="text-input"
+                          validated={validated}
+                          disabled={options.disabled}
+                          aria-label={title}
+                          autoComplete={options.new_password ? "new-password" : null}
+                          type={show ? "text" : "password"}
+                          value={val}
+                          onChange={(_event, value) => change(value)} />
+            <Button variant="control"
+                    onClick={() => setShow(!show)}
+                    isDisabled={options.disabled}>
+                { show ? <EyeSlashIcon /> : <EyeIcon /> }
+            </Button>
+        </InputGroup>);
 };
 
 export const PassInput = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: options.value || "",
 
         render: (val, change, validated) =>
-            <TextInputPF4 data-field={tag} data-field-type="text-input"
-                   validated={validated}
-                   disabled={options.disabled}
-                   aria-label={title}
-                   type="password" value={val}
-                   onChange={change} />
+            <PassInputElement tag={tag}
+                              title={title}
+                              options={options}
+                              val={val}
+                              change={change}
+                              validated={validated} />
     };
 };
 
-const TypeAheadSelectElement = ({ options, change }) => {
-    const [isOpen, setIsOpen] = useState(false);
-    const [value, setValue] = useState(null);
-
+const TypeAheadSelectElement = ({ value, options, change }) => {
     return (
-        <TypeAheadSelect
-            variant={SelectVariant.typeahead}
-            isCreatable
-            createText={_("Use")}
-            id="nfs-path-on-server"
-            isOpen={isOpen}
-            selections={value}
-            onToggle={isOpen => setIsOpen(isOpen)}
-            onSelect={(event, value) => { setValue(value); change(value) }}
-            onClear={() => setValue(false)}
-            isDisabled={options.disabled}>
-            {options.choices.map(entry => <SelectOption key={entry} value={entry} />)}
-        </TypeAheadSelect>
+        <TypeaheadSelect toggleProps={ { id: "nfs-path-on-server" } }
+                         isScrollable
+                         isCreatable
+                         createOptionMessage={val => cockpit.format(_("Use $0"), val)}
+                         selected={value}
+                         onSelect={(_, value) => change(value)}
+                         onClearSelection={() => change("")}
+                         isDisabled={options.disabled}
+                         selectOptions={options.choices.map(entry => ({ value: entry, content: entry }))} />
     );
 };
 
 export const ComboBox = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: options.value || "",
 
         render: (val, change, validated) => {
-            if (options.choices && options.choices.length > 0)
-                return <div data-field={tag} data-field-type="combobox">
-                    <TypeAheadSelectElement options={options} change={change} />
-                </div>;
-            else
-                return <TextInputPF4 data-field={tag} data-field-type="text-input"
-                                     validated={validated}
-                                     aria-label={title}
-                                     value={val}
-                                     isDisabled={options.disabled}
-                                     onChange={change} />;
+            return (
+                <div data-field={tag} data-field-type="combobox">
+                    <TypeAheadSelectElement value={val} options={options} change={change} />
+                </div>
+            );
         }
     };
 };
 
 export const SelectOne = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: options.value || options.choices[0].value,
 
         render: (val, change, validated) => {
@@ -608,7 +737,7 @@ export const SelectOne = (tag, title, options) => {
                 <div data-field={tag} data-field-type="select" data-value={val}>
                     <FormSelect value={val} aria-label={tag}
                                 validated={validated}
-                                onChange={change}>
+                                onChange={(_, value) => change(value)}>
                         { options.choices.map(c => <FormSelectOption value={c.value} isDisabled={c.disabled}
                                                                      key={c.title} label={c.title} />) }
                     </FormSelect>
@@ -620,31 +749,39 @@ export const SelectOne = (tag, title, options) => {
 
 export const SelectOneRadio = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: options.value || options.choices[0].value,
         hasNoPaddingTop: true,
 
         render: (val, change) => {
-            return (
-                <Split hasGutter data-field={tag} data-field-type="select-radio">
-                    { options.choices.map(c => (
-                        <Radio key={c.value} isChecked={val == c.value} data-data={c.value}
+            const vertical = options?.vertical || false;
+            const fields = options.choices.map(c => (
+                <Radio key={c.value} isChecked={val === c.value} data-data={c.value}
                             id={tag + '.' + c.value}
-                            onChange={event => change(c.value)} label={c.title} />))
-                    }
-                </Split>
-            );
+                            onChange={() => change(c.value)} label={c.title} />));
+
+            if (vertical) {
+                return (
+                    <div data-field={tag} data-field-type="select-radio">
+                        {fields}
+                    </div>);
+            } else {
+                return (
+                    <Split hasGutter data-field={tag} data-field-type="select-radio">
+                        {fields}
+                    </Split>);
+            }
         }
     };
 };
 
 export const SelectRow = (tag, headers, options) => {
     return {
-        tag: tag,
+        tag,
         title: null,
-        options: options,
+        options,
         initial_value: options.value || options.choices[0].value,
 
         render: (val, change) => {
@@ -658,7 +795,7 @@ export const SelectRow = (tag, headers, options) => {
                             return (
                                 <tr key={row.value}
                                     onMouseDown={ev => { if (ev && ev.button === 0) change(row.value); }}
-                                    className={row.value == val ? "highlight-ct" : ""}>
+                                    className={row.value === val ? "highlight-ct" : ""}>
                                     {row.columns.map(c => <td key={c}>{c}</td>)}
                                 </tr>
                             );
@@ -677,10 +814,11 @@ function nice_block_name(block) {
 
 export const SelectSpaces = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
-        initial_value: [],
+        tag,
+        title,
+        options,
+        initial_value: options.value || [],
+        hasNoPaddingTop: options.spaces.length === 0,
 
         render: (val, change) => {
             if (options.spaces.length === 0)
@@ -694,21 +832,16 @@ export const SelectSpaces = (tag, title, options) => {
                         const block = spc.block ? nice_block_name(spc.block) : "";
                         const desc = block === spc.desc ? "" : spc.desc;
 
-                        const on_change = (checked) => {
+                        const on_change = (_event, checked) => {
+                            // Be careful to keep "val" in the same order as "options.spaces".
                             if (checked && !selected)
-                                change(val.concat(spc));
+                                change(options.spaces.filter(v => val.indexOf(v) >= 0 || v === spc));
                             else if (!checked && selected)
-                                change(val.filter(v => (v != spc)));
+                                change(val.filter(v => (v !== spc)));
                         };
 
-                        return (
-                            <DataListItem key={spc.block ? spc.block.Device : spc.desc}>
-                                <DataListItemRow>
-                                    <DataListCheck id={(spc.block ? spc.block.Device : spc.desc) + "-row-checkbox"}
-                                                   isChecked={selected} onChange={on_change} />
-                                    <label htmlFor={(spc.block ? spc.block.Device : spc.desc) + "-row-checkbox"}
-                                           className='data-list-row-checkbox-label'>
-                                        <DataListItemCells
+                        const datalistcells = (
+                            <DataListItemCells
                                             dataListCells={[
                                                 <DataListCell key="select-space-name" className="select-space-name">
                                                     {format_size_and_text(spc.size, desc)}
@@ -717,7 +850,20 @@ export const SelectSpaces = (tag, title, options) => {
                                                     {block}
                                                 </DataListCell>,
                                             ]}
-                                        />
+                            />);
+
+                        const key = block || desc;
+
+                        return (
+                            <DataListItem data-space-name={key} key={key}>
+                                <DataListItemRow>
+                                    <DataListCheck id={(spc.block ? spc.block.Device : spc.desc) + "-row-checkbox"}
+                                                   isDisabled={options.min_selected &&
+                                                               selected && val.length <= options.min_selected}
+                                                   isChecked={selected} onChange={on_change} />
+                                    <label htmlFor={(spc.block ? spc.block.Device : spc.desc) + "-row-checkbox"}
+                                           className='data-list-row-checkbox-label'>
+                                        {datalistcells}
                                     </label>
                                 </DataListItemRow>
                             </DataListItem>
@@ -732,9 +878,9 @@ export const SelectSpaces = (tag, title, options) => {
 
 export const SelectSpace = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: null,
 
         render: (val, change) => {
@@ -752,12 +898,14 @@ export const SelectSpace = (tag, title, options) => {
                                 change(spc);
                         };
 
+                        const key = block || desc;
+
                         return (
-                            <DataListItem key={spc.block ? spc.block.Device : spc.desc}>
+                            <DataListItem data-space-name={key} key={key}>
                                 <DataListItemRow>
-                                    <div className="pf-c-data-list__item-control">
-                                        <div className="pf-c-data-list__check">
-                                            <input type='radio' value={desc} name='space' checked={val == spc} onChange={on_change} />
+                                    <div className="pf-v6-c-data-list__item-control">
+                                        <div className="pf-v6-c-data-list__check">
+                                            <input type='radio' value={desc} name='space' checked={val === spc} onChange={on_change} />
                                         </div>
                                     </div>
                                     <DataListItemCells
@@ -781,31 +929,30 @@ export const SelectSpace = (tag, title, options) => {
     };
 };
 
-const CheckBoxComponent = ({ tag, val, title, tooltip, update_function }) => {
+const CheckBoxComponent = ({ tag, val, title, tooltip, disabled, update_function }) => {
     return (
         <Checkbox data-field={tag} data-field-type="checkbox"
                   id={tag}
                   isChecked={val}
+                  isDisabled={disabled}
                   label={
                       <>
                           {title}
                           { tooltip && <Popover bodyContent={tooltip}>
-                              <Button className="dialog-item-tooltip" variant="link">
-                                  <HelpIcon />
-                              </Button>
+                              <Button icon={<HelpIcon />} className="dialog-item-tooltip" variant="link" />
                           </Popover>
                           }
                       </>
                   }
-                  onChange={update_function} />
+                  onChange={(_, v) => update_function(v)} />
     );
 };
 
 export const CheckBoxes = (tag, title, options) => {
     return {
-        tag: tag,
-        title: title,
-        options: options,
+        tag,
+        title,
+        options,
         initial_value: options.value || { },
         hasNoPaddingTop: true,
 
@@ -818,25 +965,29 @@ export const CheckBoxes = (tag, title, options) => {
                     change(val);
                 }
 
-                if (field.type === undefined || field.type == "checkbox")
+                if (field.type === undefined || field.type === "checkbox")
                     return <CheckBoxComponent key={`checkbox-${ftag}`}
                                               tag={ftag}
                                               val={fval}
                                               title={field.title}
+                                              disabled={field.disabled}
                                               tooltip={field.tooltip}
                                               options={options}
                                               update_function={fchange} />;
-                else if (field.type == "checkboxWithInput")
+                else if (field.type === "checkboxWithInput")
                     return <TextInputCheckedComponent key={`checkbox-with-text-${ftag}`}
                                                       tag={ftag}
                                                       val={fval}
                                                       title={field.title}
                                                       update_function={fchange} />;
+                else
+                    return null;
             });
 
-            if (options.fields.length == 1)
+            if (options.fields.length === 1)
                 return fieldset;
 
+            // eslint-disable-next-line react/jsx-no-useless-fragment
             return <>{ fieldset }</>;
         }
     };
@@ -848,8 +999,8 @@ const TextInputCheckedComponent = ({ tag, val, title, update_function }) => {
             <Checkbox isChecked={val !== false}
                       id={tag}
                       label={title}
-                      onChange={checked => update_function(checked ? "" : false)} />
-            {val !== false && <TextInputPF4 id={tag + "-input"} value={val} onChange={update_function} />}
+                      onChange={(_event, checked) => update_function(checked ? "" : false)} />
+            {val !== false && <TextInputPF4 id={tag + "-input"} value={val} onChange={(_event, value) => update_function(value)} />}
         </div>
     );
 };
@@ -858,7 +1009,7 @@ export const Skip = (className, options) => {
     return {
         tag: false,
         title: null,
-        options: options,
+        options,
         initial_value: false,
 
         render: () => {
@@ -869,7 +1020,7 @@ export const Skip = (className, options) => {
 
 export const Message = (text, options) => {
     return {
-        options: options,
+        options,
 
         render: () => <HelperText><HelperTextItem icon={<InfoIcon />}>{text}</HelperTextItem></HelperText>,
     };
@@ -891,7 +1042,7 @@ function size_slider_round(value, round) {
 class SizeSliderElement extends React.Component {
     constructor(props) {
         super();
-        this.units = cockpit.get_byte_units(props.value || props.max);
+        this.units = get_byte_units(props.value || props.max);
         this.state = { unit: this.units.find(u => u.selected).factor };
     }
 
@@ -900,8 +1051,8 @@ class SizeSliderElement extends React.Component {
         const min = this.props.min || 0;
         const { unit } = this.state;
 
-        const change_slider = (f) => {
-            onChange(Math.max(min, size_slider_round(f * max / 100, round)));
+        const change_slider = (_event, f) => {
+            onChange(Math.max(min, size_slider_round(f, round)));
         };
 
         const change_text = (value) => {
@@ -911,10 +1062,11 @@ class SizeSliderElement extends React.Component {
              * the text input without getting the text changed all the
              * time by rounding, etc.
              */
-            onChange({ text: value, unit: unit });
+            onChange({ text: value, unit });
         };
 
-        let slider_val, text_val;
+        let slider_val;
+        let text_val;
         if (val.text && val.unit) {
             slider_val = Number(val.text) * val.unit;
             text_val = val.text;
@@ -923,18 +1075,22 @@ class SizeSliderElement extends React.Component {
             text_val = cockpit.format_number(val / unit);
         }
 
-        const change_unit = (u) => this.setState({
-            unit: Number(u),
-            text: (text_val / this.state.unit) * Number(u)
-        });
+        const change_unit = (_, u) => {
+            if (val.unit)
+                onChange({ text: val.text, unit: Number(u) });
+            else
+                onChange(size_slider_round(val / unit * Number(u), round));
+            this.setState({ unit: Number(u) });
+        };
 
         return (
             <Grid hasGutter className="size-slider">
                 <GridItem span={12} sm={8}>
-                    <Slider showBoundaries={false} value={(slider_val / max) * 100} onChange={change_slider} />
+                    <Slider showBoundaries={false} min={min} max={max} step={(max - min) / 500}
+                            value={slider_val} onChange={change_slider} />
                 </GridItem>
                 <GridItem span={6} sm={2}>
-                    <TextInputPF4 className="size-text" value={text_val} onChange={change_text} />
+                    <TextInputPF4 className="size-text" value={text_val} onChange={(_event, value) => change_text(value)} />
                 </GridItem>
                 <GridItem span={6} sm={2}>
                     <FormSelect className="size-unit" value={unit} aria-label={tag} onChange={change_unit}>
@@ -967,7 +1123,7 @@ export const SizeSlider = (tag, title, options) => {
                 const fmt = cockpit.format_number(limit / unit);
                 const parse = +fmt * unit;
 
-                if (val == parse)
+                if (val === parse)
                     val = limit;
             };
 
@@ -998,11 +1154,11 @@ export const SizeSlider = (tag, title, options) => {
        have to use it below for the 'max' option in order to pick up
        changes to it.
      */
-    const all_options = Object.assign({ }, options, { validate: validate });
+    const all_options = Object.assign({ }, options, { validate });
 
     return {
-        tag: tag,
-        title: title,
+        tag,
+        title,
         options: all_options,
         initial_value: options.value || options.max || 0,
 
@@ -1021,21 +1177,32 @@ export const SizeSlider = (tag, title, options) => {
     };
 };
 
+export const Group = (title, fields) => {
+    return {
+        tag: null,
+        title,
+        is_group: true,
+        hasNoPaddingTop: true,
+        options: { nested_fields: fields },
+
+        render: (val, change) => null,
+    };
+};
+
 export const BlockingMessage = (usage) => {
     const usage_desc = {
-        pvol:                  _("physical volume of LVM2 volume group"),
-        mdraid:                _("member of RAID device"),
-        vdo:                   _("backing device for VDO device"),
-        "stratis-pool-member": _("member of Stratis pool")
+        pvol: _("physical volume of LVM2 volume group"),
+        "mdraid-member": _("member of MDRAID device"),
+        vdo: _("backing device for VDO device"),
+        "stratis-pool-member": _("member of Stratis pool"),
+        mounted: _("Filesystem outside the target"),
+        "btrfs-device": _("device of btrfs volume"),
     };
 
     const rows = [];
     usage.forEach(use => {
         if (use.blocking && use.block) {
-            const fsys = client.blocks_stratis_fsys[use.block.path];
-            const name = (fsys
-                ? fsys.Devnode
-                : block_name(client.blocks[use.block.CryptoBackingDevice] || use.block));
+            const name = teardown_block_name(use);
             rows.push({
                 columns: [name, use.location || "-", usage_desc[use.usage] || "-"]
             });
@@ -1049,7 +1216,7 @@ export const BlockingMessage = (usage) => {
                           columns={[
                               { title: _("Device") },
                               { title: _("Location") },
-                              { title:  _("Use") }
+                              { title: _("Use") }
                           ]}
                           rows={rows} />
         </div>);
@@ -1062,16 +1229,17 @@ const UsersPopover = ({ users }) => {
 
     return (
         <Popover
+            appendTo={document.body}
             bodyContent={
                 <>
                     { services.length > 0
-                        ? <p>
-                            <b>{_("Services using the location")}</b>
+                        ? <>
+                            <p><b>{_("Services using the location")}</b></p>
                             <List>
                                 { services.slice(0, max).map((u, i) => <ListItem key={i}>{u.unit.replace(/\.service$/, "")}</ListItem>) }
                                 { services.length > max ? <ListItem key={max}>...</ListItem> : null }
                             </List>
-                        </p>
+                        </>
                         : null
                     }
                     { services.length > 0 && processes.length > 0
@@ -1079,46 +1247,86 @@ const UsersPopover = ({ users }) => {
                         : null
                     }
                     { processes.length > 0
-                        ? <p>
-                            <b>{_("Processes using the location")}</b>
+                        ? <>
+                            <p><b>{_("Processes using the location")}</b></p>
                             <List>
                                 { processes.slice(0, max).map((u, i) => <ListItem key={i}>{u.comm} (user: {u.user}, pid: {u.pid})</ListItem>) }
                                 { processes.length > max ? <ListItem key={max}>...</ListItem> : null }
                             </List>
-                        </p>
+                        </>
                         : null
                     }
                 </>}>
-            <Button variant="link" style={{ visibility: users.length == 0 ? "hidden" : null }}>
-                <ExclamationTriangleIcon className="ct-icon-exclamation-triangle" /> { "\n" }
+            <Button icon={<ExclamationTriangleIcon className="ct-icon-exclamation-triangle" />} variant="link" style={{ visibility: users.length === 0 ? "hidden" : null }}>
+                { "\n" }
                 {_("Currently in use")}
             </Button>
         </Popover>);
 };
 
-export const TeardownMessage = (usage) => {
-    if (usage.length == 0)
+function is_expected_unmount(usage, expect_single_unmount) {
+    return (expect_single_unmount && usage.length === 1 &&
+            usage[0].usage === "mounted" && usage[0].location === expect_single_unmount);
+}
+
+const teardown_block_name = use => {
+    const block_stratis = client.blocks_stratis_fsys[use.block.path];
+    const block_btrfs = client.blocks_fsys_btrfs[use.block.path];
+    let name;
+    if (block_stratis) {
+        name = block_stratis.Devnode;
+    } else if (block_btrfs && use.name) {
+        name = use.name;
+    } else {
+        name = block_name(client.blocks[use.block.CryptoBackingDevice] || use.block);
+    }
+
+    return name.replace(/^\/dev\//, "");
+};
+
+export const TeardownMessage = (usage, expect_single_unmount) => {
+    if (!usage.Teardown)
         return null;
+
+    if (client.in_anaconda_mode() && !expect_single_unmount)
+        return <AnacondaTeardownMessage usage={usage} />;
+
+    if (is_expected_unmount(usage, expect_single_unmount))
+        return <StopProcessesMessage mount_point={expect_single_unmount} users={usage[0].users} />;
 
     const rows = [];
     usage.forEach((use, index) => {
         if (use.block) {
-            const fsys = client.blocks_stratis_fsys[use.block.path];
-            const name = (fsys
-                ? fsys.Devnode
-                : block_name(client.blocks[use.block.CryptoBackingDevice] || use.block));
+            const name = teardown_block_name(use);
+            let location = use.location;
+
+            /* Don't show mount points used internally by Cockpit.
+             * It's fine to tear them down, but we don't want people
+             * to start worrying about them.
+             */
+            if (location && location.startsWith(BTRFS_TOOL_MOUNT_PATH))
+                return;
+
+            if (use.usage === "mounted") {
+                location = client.strip_mount_point_prefix(location);
+                if (location === false)
+                    location = _("(Not part of target)");
+            }
             rows.push({
                 columns: [name,
-                    use.location || "-",
+                    location || "-",
                     use.actions.length ? use.actions.join(", ") : "-",
                     {
                         title: <UsersPopover users={use.users || []} />,
-                        props: { className: "ct-text-align-right" }
+                        props: { className: "pf-v6-u-text-align-right" }
                     }
                 ]
             });
         }
     });
+
+    if (rows.length === 0)
+        return null;
 
     return (
         <div className="modal-footer-teardown">
@@ -1127,50 +1335,121 @@ export const TeardownMessage = (usage) => {
                           columns={[
                               { title: _("Device") },
                               { title: _("Location") },
-                              { title:  _("Action") },
-                              { title:  "" }
+                              { title: _("Action") },
+                              { title: "" }
                           ]}
                           rows={rows} />
         </div>);
 };
 
-export function init_active_usage_processes(client, usage, top_action, child_action) {
+const AnacondaTeardownMessage = ({ usage }) => {
+    const rows = [];
+
+    usage.forEach((use, index) => {
+        if (use.data_warning) {
+            const name = teardown_block_name(use);
+            const location = client.strip_mount_point_prefix(use.location) || use.block.IdLabel || "-";
+
+            rows.push(
+                <Tr key={index}>
+                    <Td className="pf-v6-u-font-weight-bold">{name}</Td>
+                    <Td>{location}</Td>
+                    <Td>{use.data_warning}</Td>
+                </Tr>);
+        }
+    });
+
+    if (rows.length > 0) {
+        return (
+            <div className="modal-footer-teardown">
+                <HelperText>
+                    <HelperTextItem variant="error">
+                        {_("Important data might be deleted:")}
+                    </HelperTextItem>
+                </HelperText>
+                <Table variant="compact" borders={false}><Tbody>{rows}</Tbody></Table>
+            </div>);
+    }
+};
+
+export function teardown_danger_message(usage, expect_single_unmount) {
+    if (is_expected_unmount(usage, expect_single_unmount))
+        return stop_processes_danger_message(usage[0].users);
+
+    const usage_with_users = usage.filter(u => u.users);
+    const n_processes = usage_with_users.reduce((sum, u) => sum + u.users.filter(u => u.pid).length, 0);
+    const n_services = usage_with_users.reduce((sum, u) => sum + u.users.filter(u => u.unit).length, 0);
+    if (n_processes > 0 && n_services > 0) {
+        return _("Related processes and services will be forcefully stopped.");
+    } else if (n_processes > 0) {
+        return _("Related processes will be forcefully stopped.");
+    } else if (n_services > 0) {
+        return _("Related services will be forcefully stopped.");
+    } else {
+        return null;
+    }
+}
+
+export function init_teardown_usage(client, usage, expect_single_unmount) {
     return {
-        title: _("Checking related processes"),
-        func: dlg => {
-            return for_each_async(usage, u => {
-                if (u.usage == "mounted") {
-                    return client.nfs.entry_users({
-                        fields: [null, decode_filename(u.fsys.MountPoints[0])],
-                        mounted: true
-                    })
-                            .then(users => {
-                                u.users = users;
-                            });
-                } else
-                    return Promise.resolve();
-            }).then(() => {
-                dlg.set_attribute("Teardown", TeardownMessage(usage, top_action, child_action));
-                const usage_with_users = usage.filter(u => u.users);
-                const n_processes = usage_with_users.reduce((sum, u) => sum + u.users.filter(u => u.pid).length, 0);
-                const n_services = usage_with_users.reduce((sum, u) => sum + u.users.filter(u => u.unit).length, 0);
-                if (n_processes > 0 && n_services > 0)
-                    dlg.add_danger(_("Related processes and services will be forcefully stopped."));
-                else if (n_processes > 0)
-                    dlg.add_danger(_("Related processes will be forcefully stopped."));
-                else if (n_services > 0)
-                    dlg.add_danger(_("Related services will be forcefully stopped."));
-            });
+        title: _("Checking filesystem usage"),
+        func: async function (dlg) {
+            let have_data = false;
+            for (const u of usage) {
+                if (u.usage === "mounted") {
+                    u.users = await client.find_mount_users(u.location);
+                }
+                if (client.in_anaconda_mode() && !expect_single_unmount && u.block) {
+                    if (u.block.IdUsage === "filesystem" &&
+                        ["xfs", "ext2", "ext3", "ext4", "btrfs", "vfat", "ntfs"].indexOf(u.block.IdType) >= 0) {
+                        const empty = await cockpit.script(fsys_is_empty_sh,
+                                                           [decode_filename(u.block.PreferredDevice)],
+                                                           { superuser: "require", err: "message" });
+                        if (empty.trim() !== "yes") {
+                            try {
+                                const info = JSON.parse(empty);
+                                u.data_warning = cockpit.format(_("$0 used, $1 total"),
+                                                                fmt_size((info.total - info.free) * info.unit),
+                                                                fmt_size(info.total * info.unit));
+                            } catch {
+                                u.data_warning = _("Device contains unrecognized data");
+                            }
+                        }
+                    } else if (u.block.IdUsage === "crypto" && !client.blocks_cleartext[u.block.path]) {
+                        u.data_warning = _("Locked encrypted device might contain data");
+                    } else if (!client.blocks_ptable[u.block.path] &&
+                               u.block.IdUsage && u.block.IdUsage !== "raid") {
+                        u.data_warning = _("Device contains unrecognized data");
+                    }
+                    if (u.data_warning)
+                        have_data = true;
+                }
+            }
+
+            if (have_data) {
+                usage.Teardown = true;
+                dlg.need_confirmation(_("I confirm I want to lose this data forever"));
+            } else if (client.in_anaconda_mode() && !expect_single_unmount) {
+                dlg.need_confirmation(null);
+            } else {
+                const msg = teardown_danger_message(usage, expect_single_unmount);
+                if (msg)
+                    dlg.add_danger(msg);
+            }
+            dlg.set_attribute("Teardown", TeardownMessage(usage, expect_single_unmount));
         }
     };
 }
 
 export const StopProcessesMessage = ({ mount_point, users }) => {
+    if (!users || users.length === 0)
+        return null;
+
     const process_rows = users.filter(u => u.pid).map(u => {
         return {
             columns: [
                 u.pid,
-                { title: u.cmd.substr(0, 100), props: { modifier: "breakWord" } },
+                { title: u.cmd.substring(0, 100), props: { modifier: "breakWord" } },
                 u.user || "-",
                 { title: format_delay(-u.since * 1000), props: { modifier: "nowrap" } }
             ]
@@ -1181,7 +1460,7 @@ export const StopProcessesMessage = ({ mount_point, users }) => {
         return {
             columns: [
                 { title: u.unit.replace(/\.service$/, ""), props: { modifier: "breakWord" } },
-                { title: u.cmd.substr(0, 100), props: { modifier: "breakWord" } },
+                { title: u.cmd.substring(0, 100), props: { modifier: "breakWord" } },
                 { title: u.desc || "", props: { modifier: "breakWord" } },
                 { title: format_delay(-u.since * 1000), props: { modifier: "nowrap" } }
             ]
@@ -1195,18 +1474,19 @@ export const StopProcessesMessage = ({ mount_point, users }) => {
     return (
         <div className="modal-footer-teardown">
             { process_rows.length > 0
-                ? <p>{fmt_to_fragments(_("The mount point $0 is in use by these processes:"), <b>{mount_point}</b>)}
+                ? <>
+                    <p>{fmt_to_fragments(_("The mount point $0 is in use by these processes:"), <b>{mount_point}</b>)}</p>
                     <ListingTable variant='compact'
                                   columns={
                                       [
                                           { title: _("PID"), props: colprops },
                                           { title: _("Command"), props: colprops },
                                           { title: _("User"), props: colprops },
-                                          { title: _("Runtime"), props: colprops }
+                                          { title: _("Started"), props: colprops }
                                       ]
                                   }
                                       rows={process_rows} />
-                </p>
+                </>
                 : null
             }
             { process_rows.length > 0 && service_rows.length > 0
@@ -1214,18 +1494,19 @@ export const StopProcessesMessage = ({ mount_point, users }) => {
                 : null
             }
             { service_rows.length > 0
-                ? <p>{fmt_to_fragments(_("The mount point $0 is in use by these services:"), <b>{mount_point}</b>)}
+                ? <>
+                    <p>{fmt_to_fragments(_("The mount point $0 is in use by these services:"), <b>{mount_point}</b>)}</p>
                     <ListingTable variant='compact'
                                   columns={
                                       [
                                           { title: _("Service"), props: colprops },
                                           { title: _("Command"), props: colprops },
                                           { title: _("Description"), props: colprops },
-                                          { title: _("Runtime"), props: colprops }
+                                          { title: _("Started"), props: colprops }
                                       ]
                                   }
                                   rows={service_rows} />
-                </p>
+                </>
                 : null
             }
         </div>);

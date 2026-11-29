@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 import QUnit from "qunit-tests";
 
@@ -126,7 +127,7 @@ QUnit.test("decode", function (assert) {
     for (let i = 0; i < checks.length; i++) {
         const options = { };
         const path = cockpit.location.decode(checks[i][0], options);
-        assert.deepEqual({ path: path, options: options }, checks[i][1], "decode(\"" + checks[i][0] + "\")");
+        assert.deepEqual({ path, options }, checks[i][1], "decode(\"" + checks[i][0] + "\")");
     }
 });
 
@@ -285,6 +286,7 @@ QUnit.test("test", function (assert) {
     assert.deepEqual(cockpit.location.path, ["hello"], "path is right");
 
     window.setTimeout(function() {
+        /* window.location.hash has changed so the old `location` object is no longer valid and .go/replace are ignored */
         location.go(["not-gonna-happen"]);
         assert.strictEqual(window.location.hash, "#/other", "hash is correct");
 
@@ -296,6 +298,24 @@ QUnit.test("test", function (assert) {
 
     /* User or something else navigates */
     window.location.hash = "#/other";
+});
+
+/* Set url_root in beforeEach so the test does not flake */
+QUnit.module("url_root tests", {
+    beforeEach: () => {
+        window.mock = { url_root: "cockpit" };
+    },
+    afterEach: () => {
+        window.mock = null;
+    }
+});
+
+QUnit.test("encode", assert => {
+    let path = cockpit.location.encode("path", "", true);
+    assert.equal(path, "/cockpit/path", "path is correct");
+    /* an existing url_root should not be prepended */
+    path = cockpit.location.encode("/cockpit/path", "", true);
+    assert.equal(path, "/cockpit/path", "path is correct");
 });
 
 QUnit.start();

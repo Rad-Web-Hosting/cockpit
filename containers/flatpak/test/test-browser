@@ -10,25 +10,25 @@ from gi.repository import Gio, GLib
 TEST_DIR = os.path.dirname(__file__)
 TESTLIB = os.path.join(TEST_DIR, "test-lib.js")
 FLATPAK_ID = "org.cockpit_project.CockpitClient"
-JS_TIMEOUT = 15
+JS_TIMEOUT = 20
 
 
 class BrowserTest(unittest.TestCase):
     @classmethod
-    def setUpClass(klass):
+    def setUpClass(cls):
         # Hide localstorage to start browser from clean state
-        klass.datadir = os.path.expanduser("~/.var/app/org.cockpit_project.CockpitClient")
-        if os.path.exists(klass.datadir):
-            klass.data_backup = klass.datadir + ".cockpittest"
-            os.rename(klass.datadir, klass.data_backup)
+        cls.datadir = os.path.expanduser("~/.var/app/org.cockpit_project.CockpitClient")
+        if os.path.exists(cls.datadir):
+            cls.data_backup = cls.datadir + ".cockpittest"
+            os.rename(cls.datadir, cls.data_backup)
         else:
-            klass.data_backup = None
+            cls.data_backup = None
 
     @classmethod
-    def tearDownClass(klass):
-        shutil.rmtree(klass.datadir)
-        if klass.data_backup:
-            os.rename(klass.data_backup, klass.datadir)
+    def tearDownClass(cls):
+        shutil.rmtree(cls.datadir)
+        if cls.data_backup:
+            os.rename(cls.data_backup, cls.datadir)
 
     def setUp(self):
         with open(TESTLIB) as f:
@@ -53,19 +53,25 @@ class BrowserTest(unittest.TestCase):
         handler = self.win_actions.connect('action-added', lambda _group, name: actions.add(name))
         main = GLib.MainContext.default()
         while not actions:
-            main.iteration(True)
+            main.iteration(may_block=True)
         self.win_actions.disconnect(handler)
         self.assertIn("run-js", actions)
 
     def tearDown(self):
         if shutil.which("import"):
-            subprocess.call(["import", "-window", "root", f"test-browser-{ self.id().split('.')[-1] }.png"])
+            subprocess.call(["import", "-window", "root", f"test-browser-{self.id().split('.')[-1]}.png"])
         self.app_actions.activate_action("quit")
         self.assertEqual(self.p_client.wait(), 0)
 
-    def run_js(self, js_name):
+    def run_js(self, js_name, substitutions=None):
         with open(os.path.join(TEST_DIR, js_name)) as f:
             js = f.read()
+
+        for (pattern, replacement) in (substitutions or []):
+            js = js.replace(pattern, replacement)
+
+        # WebKit.run_javascript() needs some serializable return value
+        js += '\ntrue\n'
 
         result = None
 
@@ -79,6 +85,8 @@ class BrowserTest(unittest.TestCase):
             result = v
 
         def on_timeout():
+            self.win_actions.activate_action("run-js", GLib.Variant.new_string(
+                'new XMLSerializer().serializeToString(document)'))
             nonlocal result
             result = "timed out waiting for JavaScript result"
 
@@ -88,7 +96,7 @@ class BrowserTest(unittest.TestCase):
         main = GLib.MainContext.default()
         GLib.timeout_add_seconds(JS_TIMEOUT, on_timeout)
         while not result:
-            main.iteration(True)
+            main.iteration(may_block=True)
 
         self.win_actions.disconnect(handler)
 
@@ -114,6 +122,15 @@ class BrowserTest(unittest.TestCase):
 
         # check that `invalid` was not added and try to remove `localhost` from the list
         self.assertEqual(self.run_js("test-browser-login-remove.js"), "PASS")
+
+        # SSH login
+        host = os.environ.get("COCKPIT_TEST_SSH_HOST")
+        if host:
+            substs = [
+                ("%HOST%", host),
+                ("%PASS%", os.environ["COCKPIT_TEST_SSH_PASS"]),
+            ]
+            self.assertEqual(self.run_js("test-browser-login-ssh.js", substs), "page-load")
 
 
 unittest.main()

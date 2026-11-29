@@ -1,74 +1,68 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2015 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
-
-import parent
-import unittest
-import time
-
-from storagelib import *
-from testlib import *
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
 
-class TestStorageResize(StorageCase):
+import os
 
-    # LUKS uses memory hard PBKDF, 1 GiB is not enough; see https://bugzilla.redhat.com/show_bug.cgi?id=1881829
+import storagelib
+import testlib
+
+
+class TestStorageResize(storagelib.StorageCase):
+
+    # on RHEL 8, provide enough RAM for cryptsetup's PBKDF (https://issues.redhat.com/browse/RHEL-8258)
+    # On any newer OS, cryptsetup gets along with less RAM
     provision = {
-        "0": {"memory_mb": 1536}
+        "0": {"memory_mb": 1400 if os.environ.get("TEST_OS", "").startswith("rhel-8-") else None}
     }
 
     def checkResize(self, fsys, crypto, can_shrink, can_grow, shrink_needs_unmount=None, grow_needs_unmount=None):
         m = self.machine
         b = self.browser
 
-        fsys_row = 1
-        fsys_tab = 2
-
         need_passphrase = crypto and self.default_crypto_type == "luks2"
+        filesystem_desc = f"{fsys} filesystem"
+        filesystem_desc_enc = filesystem_desc
+        if crypto:
+            filesystem_desc_enc = filesystem_desc + " (encrypted)"
 
         self.login_and_go("/storage")
-        m.add_disk("500M", serial="DISK1")
-        b.wait_in_text("#drives", "DISK1")
+        disk = m.add_disk("500M", serial="DISK1")
+        b.wait_visible(self.card_row("Storage", name=f"/dev/{disk['dev']}"))
 
-        m.execute("vgcreate TEST /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_DISK1")
-        m.execute("lvcreate TEST -n vol -L 200m")
-        b.wait_in_text("#devices", "TEST")
-        b.click('#devices .sidepanel-row:contains("TEST")')
-        b.wait_visible("#storage-detail")
-        self.content_row_wait_in_col(1, 1, "vol")
+        m.execute("vgcreate TEST /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_DISK1; udevadm trigger")
+        b.wait_visible(self.card_row("Storage", name="TEST"))
 
-        self.content_row_action(1, "Format")
+        m.execute("lvcreate TEST -n vol -L 320m")  # minimum xfs size is ~300MB
+        b.wait_visible(self.card_row("Storage", name="vol"))
+
+        self.click_card_row("Storage", name="TEST")
+        b.wait_visible(self.card("LVM2 volume group"))
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 1), "vol")
+
+        self.click_dropdown(self.card_row("LVM2 logical volumes", 1), "Format")
         self.dialog_wait_open()
         self.dialog_wait_apply_enabled()
         self.dialog_set_val("name", "FSYS")
         self.dialog_set_val("type", fsys)
-        self.dialog_set_val("mount_point", "/run/foo")
+        self.dialog_set_val("mount_point", f"{self.mnt_dir}/foo")
         if crypto:
             self.dialog_set_val("crypto", self.default_crypto_type)
             self.dialog_set_val("passphrase", "vainu-reku-toma-rolle-kaja")
             self.dialog_set_val("passphrase2", "vainu-reku-toma-rolle-kaja")
         self.dialog_apply()
-        self.dialog_wait_close()
-        self.content_tab_wait_in_info(fsys_row, fsys_tab, "Name", "FSYS")
-        self.content_tab_wait_in_info(fsys_row, fsys_tab, "Mount point", "/run/foo")
+        with b.wait_timeout(60):
+            self.dialog_wait_close()
+
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 2), filesystem_desc_enc)
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 3), f"{self.mnt_dir}/foo")
 
         if can_grow:
-            self.content_tab_action(1, 1, "Grow")
+            self.click_card_row("LVM2 logical volumes", 1)
+            b.click(self.card_button("LVM2 logical volume", "Grow"))
             self.dialog_wait_open()
             self.dialog_wait_apply_enabled()
             if grow_needs_unmount:
@@ -78,20 +72,16 @@ class TestStorageResize(StorageCase):
                 self.dialog_set_val("passphrase", "vainu-reku-toma-rolle-kaja")
             self.dialog_apply()
             self.dialog_wait_close()
-            # HACK - https://github.com/storaged-project/udisks/pull/631
-            m.execute("udevadm trigger")
-            self.content_tab_wait_in_info(1, 1, "Size", "400 MiB")
-            if grow_needs_unmount:
-                self.content_row_action(fsys_row, "Mount")
-                self.confirm()
-            self.wait_mounted(fsys_row, fsys_tab)
-            size = int(m.execute("df -k --output=size /run/foo | tail -1").strip())
+            b.wait_in_text(self.card_desc("LVM2 logical volume", "Size"), "398 MB")
+            with b.wait_timeout(30):
+                self.wait_mounted(filesystem_desc)
+            size = int(m.execute(f"df -k --output=size {self.mnt_dir}/foo | tail -1").strip())
             self.assertGreater(size, 300000)
         else:
-            self.wait_content_tab_action_disabled(1, 1, "Grow")
+            self.wait_card_button_disabled("LVM2 logical volume", "Grow")
 
         if can_shrink:
-            self.content_tab_action(1, 1, "Shrink")
+            b.click(self.card_button("LVM2 logical volume", "Shrink"))
             self.dialog_wait_open()
             self.dialog_wait_apply_enabled()
             if shrink_needs_unmount:
@@ -101,55 +91,34 @@ class TestStorageResize(StorageCase):
                 self.dialog_set_val("passphrase", "vainu-reku-toma-rolle-kaja")
             self.dialog_apply()
             self.dialog_wait_close()
-            # HACK - https://github.com/storaged-project/udisks/pull/631
-            m.execute("udevadm trigger")
-            self.content_tab_wait_in_info(1, 1, "Size", "200 MiB")
-            if shrink_needs_unmount:
-                self.content_row_action(fsys_row, "Mount")
-                self.confirm()
-                self.wait_mounted(fsys_row, fsys_tab)
-            size = int(m.execute("df -k --output=size /run/foo | tail -1").strip())
+            b.wait_in_text(self.card_desc("LVM2 logical volume", "Size"), "201 MB")
+            self.wait_mounted(filesystem_desc)
+            size = int(m.execute(f"df -k --output=size {self.mnt_dir}/foo | tail -1").strip())
             self.assertLess(size, 300000)
         else:
-            self.wait_content_tab_action_disabled(1, 1, "Shrink")
+            self.wait_card_button_disabled("LVM2 logical volume", "Shrink")
 
     def testResizeExt4(self):
-        self.checkResize("ext4", False,
+        self.checkResize("ext4", crypto=False,
                          can_shrink=True, shrink_needs_unmount=True,
                          can_grow=True, grow_needs_unmount=False)
 
     def testResizeXfs(self):
-        self.checkResize("xfs", False,
+        self.checkResize("xfs", crypto=False,
                          can_shrink=False,
                          can_grow=True, grow_needs_unmount=False)
 
-    @skipImage("No NTFS support installed", "rhel-8-4", "rhel-8-4-distropkg", "rhel-8-5", "rhel-8-6", "rhel-8-5-distropkg", "rhel-8-6-distropkg", "rhel-9-0", "rhel-9-0-distropkg", "centos-8-stream")
+    @testlib.skipImage("NTFS not supported on RHEL", "rhel-*", "centos-*")
     def testResizeNtfs(self):
-        self.checkResize("ntfs", False,
+        self.checkResize("ntfs", crypto=False,
                          can_shrink=True, shrink_needs_unmount=True,
                          can_grow=True, grow_needs_unmount=True)
 
-    @skipImage("TODO: arch does not mount the LUKS partition after growing", "arch")
+    @testlib.skipImage("TODO: arch does not mount the LUKS partition after growing", "arch")
     def testResizeLuks(self):
-        self.checkResize("ext4", True,
+        self.checkResize("ext4", crypto=True,
                          can_shrink=True, shrink_needs_unmount=True,
                          can_grow=True, grow_needs_unmount=False)
-
-    def wait_not_present_with_udev_trigger(self, selector):
-        # This is fundamentally the same as Browser.wait, but uses a
-        # longer delay between checks to avoid spamming the machine
-        # with udev triggers, which would bring it to its knees.  (And
-        # a waiting loop is simple eough to repeat the code here.)
-        #
-        m = self.machine
-        b = self.browser
-        for _ in range(int(b.cdp.timeout / 2)):
-            if not b.is_present(selector):
-                return
-            # HACK - https://github.com/storaged-project/udisks/pull/631
-            m.execute("udevadm trigger --subsystem-match=block")
-            time.sleep(5)
-        raise Error('element did not disappear')
 
     def shrink_extfs(self, fs_dev, size):
         # fsadm can automatically unmount and check the fs when doing
@@ -160,46 +129,45 @@ class TestStorageResize(StorageCase):
         # and unmount the fs explicitly.  But then we also need to
         # check it explicitly.
         #
-        self.machine.execute(f"(! findmnt -S '{fs_dev}' || umount '{fs_dev}') && fsadm -y check '{fs_dev}' && fsadm -y resize '{fs_dev}' '{size}'")
+        self.machine.execute(f"(! findmnt -S '{fs_dev}' || umount '{fs_dev}'); fsadm -y check '{fs_dev}'; fsadm -y resize '{fs_dev}' '{size}'; udevadm trigger")
 
     def testGrowShrinkHelp(self):
         m = self.machine
         b = self.browser
 
-        if self.storaged_version < [2, 7, 6]:
-            # No Filesystem.Size property
-            raise unittest.SkipTest("UDisks2 too old")
-
         self.login_and_go("/storage")
-        m.add_disk("500M", serial="DISK1")
-        b.wait_in_text("#drives", "DISK1")
+        disk = m.add_disk("500M", serial="DISK1")
+        b.wait_visible(self.card_row("Storage", name=f"/dev/{disk['dev']}"))
 
         m.execute("vgcreate TEST /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_DISK1")
-        m.execute("lvcreate TEST -n vol -L 200m")
-        b.wait_in_text("#devices", "TEST")
-        b.click('#devices .sidepanel-row:contains("TEST")')
-        b.wait_visible("#storage-detail")
-        self.content_row_wait_in_col(1, 1, "vol")
+        b.wait_visible(self.card_row("Storage", name="TEST"))
 
-        mountpoint = "/run/foo"
-        self.content_row_action(1, "Format")
+        m.execute("lvcreate TEST -n vol -L 200m")
+        b.wait_visible(self.card_row("Storage", name="vol"))
+
+        self.click_card_row("Storage", name="TEST")
+        b.wait_visible(self.card("LVM2 volume group"))
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 1), "vol")
+
+        mountpoint = f"{self.mnt_dir}/foo"
+        self.click_dropdown(self.card_row("LVM2 logical volumes", 1), "Format")
         self.dialog_wait_open()
         self.dialog_set_val("name", "FSYS")
         self.dialog_set_val("type", "ext4")
         self.dialog_set_val("mount_point", mountpoint)
         self.dialog_apply()
         self.dialog_wait_close()
-        self.content_tab_wait_in_info(1, 2, "Name", "FSYS")
-        self.content_tab_wait_in_info(1, 2, "Mount point", mountpoint)
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 2), "ext4 filesystem")
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 3), mountpoint)
 
-        vol_tab = self.content_tab_expand(1, 1)
+        # Click on the card to check the label
+        self.click_card_row("LVM2 logical volumes", 1)
+        b.wait_text(self.card_desc("ext4 filesystem", "Name"), "FSYS")
 
         # Grow the logical volume and let Cockpit grow the filesystem
-
         m.execute("lvresize TEST/vol -L+100M")
-        b.wait_visible(vol_tab + " button:contains(Grow content)")
-        self.content_tab_action(1, 1, "Grow content")
-        self.wait_not_present_with_udev_trigger(vol_tab + " button:contains(Grow content)")
+        b.click(self.card_button("LVM2 logical volume", "Grow content"))
+        b.wait_not_present(self.card_button("LVM2 logical volume", "Grow content"))
         size = int(m.execute(f"df -k --output=size {mountpoint} | tail -1").strip())
         self.assertGreater(size, 250000)
 
@@ -208,35 +176,34 @@ class TestStorageResize(StorageCase):
         fs_dev = m.execute("lsblk -pnl /dev/TEST/vol -o NAME | tail -1").strip()
         self.shrink_extfs(fs_dev, "200M")
 
-        self.content_row_action(1, "Mount")
-        self.confirm()
-        self.wait_mounted(1, 2)
-        self.content_tab_action(1, 1, "Shrink volume")
-        self.wait_not_present_with_udev_trigger(vol_tab + " button:contains(Shrink volume)")
+        b.click(self.card_button("ext4 filesystem", "Mount now"))
+        self.wait_mounted("ext4 filesystem")
+        b.click(self.card_button("LVM2 logical volume", "Shrink volume"))
+        b.wait_not_present(self.card_button("LVM2 logical volume", "Shrink volume"))
         size = int(m.execute("lvs TEST/vol -o lv_size --noheading --units b --nosuffix"))
         self.assertLess(size, 250000000)
 
+    @testlib.skipImage("cryptsetup uses too much memory, OOM on our test VMs", "rhel-8-*")
     def testGrowShrinkEncryptedHelp(self):
         m = self.machine
         b = self.browser
 
-        if self.storaged_version < [2, 8, 0]:
-            # No Encrypted.MetadataSize property
-            raise unittest.SkipTest("UDisks2 too old")
-
         self.login_and_go("/storage")
-        m.add_disk("500M", serial="DISK1")
-        b.wait_in_text("#drives", "DISK1")
+        disk = m.add_disk("500M", serial="DISK1")
+        b.wait_visible(self.card_row("Storage", name=f"/dev/{disk['dev']}"))
 
         m.execute("vgcreate TEST /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_DISK1")
-        m.execute("lvcreate TEST -n vol -L 200m")
-        b.wait_in_text("#devices", "TEST")
-        b.click('#devices .sidepanel-row:contains("TEST")')
-        b.wait_visible("#storage-detail")
-        self.content_row_wait_in_col(1, 1, "vol")
+        b.wait_visible(self.card_row("Storage", name="TEST"))
 
-        mountpoint = "/run/foo"
-        self.content_row_action(1, "Format")
+        m.execute("lvcreate TEST -n vol -L 200m")
+        b.wait_visible(self.card_row("Storage", name="vol"))
+
+        self.click_card_row("Storage", name="TEST")
+        b.wait_visible(self.card("LVM2 volume group"))
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 1), "vol")
+
+        mountpoint = f"{self.mnt_dir}/foo"
+        self.click_dropdown(self.card_row("LVM2 logical volumes", 1), "Format")
         self.dialog_wait_open()
         self.dialog_set_val("name", "FSYS")
         self.dialog_set_val("type", "ext4")
@@ -246,13 +213,10 @@ class TestStorageResize(StorageCase):
         self.dialog_set_val("mount_point", mountpoint)
         self.dialog_apply()
         self.dialog_wait_close()
-        self.content_tab_wait_in_info(1, 2, "Name", "FSYS")
-        self.content_tab_wait_in_info(1, 2, "Mount point", mountpoint)
-
-        vol_tab = self.content_tab_expand(1, 1)
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 2), "ext4 filesystem (encrypted)")
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 3), mountpoint)
 
         # Grow the logical volume and let Cockpit grow the LUKS container and the filesystem
-
         m.execute("lvresize TEST/vol -L+100M")
 
         def confirm_with_passphrase():
@@ -264,10 +228,10 @@ class TestStorageResize(StorageCase):
             self.dialog_apply()
             self.dialog_wait_close()
 
-        b.wait_visible(vol_tab + " button:contains(Grow content)")
-        self.content_tab_action(1, 1, "Grow content")
+        self.click_card_row("LVM2 logical volumes", 1)
+        b.click(self.card_button("LVM2 logical volume", "Grow content"))
         confirm_with_passphrase()
-        self.wait_not_present_with_udev_trigger(vol_tab + " button:contains(Grow content)")
+        b.wait_not_present(self.card_button("LVM2 logical volume", "Grow content"))
         size = int(m.execute(f"df -k --output=size {mountpoint} | tail -1").strip())
         self.assertGreater(size, 250000)
 
@@ -275,15 +239,12 @@ class TestStorageResize(StorageCase):
 
         fs_dev = m.execute("lsblk -pnl /dev/TEST/vol -o NAME | tail -1").strip()
         self.shrink_extfs(fs_dev, "200M")
-        self.content_row_action(1, "Mount")
-        self.confirm()
-        self.wait_mounted(1, 2)
+        b.click(self.card_button("ext4 filesystem", "Mount now"))
+        self.wait_mounted("ext4 filesystem")
 
-        vol_tab = self.content_tab_expand(1, 1)
-        b.wait_visible(vol_tab + " button:contains(Shrink volume)")
-        self.content_tab_action(1, 1, "Shrink volume")
+        b.click(self.card_button("LVM2 logical volume", "Shrink volume"))
         confirm_with_passphrase()
-        self.wait_not_present_with_udev_trigger(vol_tab + " button:contains(Shrink volume)")
+        b.wait_not_present(self.card_button("LVM2 logical volume", "Shrink volume"))
         size = int(m.execute("lvs TEST/vol -o lv_size --noheading --units b --nosuffix"))
         self.assertLess(size, 250000000)
 
@@ -292,29 +253,76 @@ class TestStorageResize(StorageCase):
         m.execute("lvresize TEST/vol -L+100M")
         m.execute(f"echo vainu-reku-toma-rolle-kaja | cryptsetup resize {fs_dev}")
 
-        b.wait_visible(vol_tab + " button:contains(Grow content)")
-        self.content_tab_action(1, 1, "Grow content")
+        b.click(self.card_button("LVM2 logical volume", "Grow content"))
         confirm_with_passphrase()
-        self.wait_not_present_with_udev_trigger(vol_tab + " button:contains(Grow content)")
+        b.wait_not_present(self.card_button("LVM2 logical volume", "Grow volume"))
         size = int(m.execute(f"df -k --output=size {mountpoint} | tail -1").strip())
         self.assertGreater(size, 250000)
 
         # Shrink the filesystem and the LUKS container and let Cockpit shrink the logical volume
-
         self.shrink_extfs(fs_dev, "198M")
         m.execute(f"echo vainu-reku-toma-rolle-kaja | cryptsetup resize '{fs_dev}' 200M")
-        self.content_row_action(1, "Mount")
-        self.confirm()
-        self.wait_mounted(1, 2)
-
-        vol_tab = self.content_tab_expand(1, 1)
-        b.wait_visible(vol_tab + " button:contains(Shrink volume)")
-        self.content_tab_action(1, 1, "Shrink volume")
+        b.click(self.card_button("ext4 filesystem", "Mount now"))
+        self.wait_mounted("ext4 filesystem")
+        b.click(self.card_button("LVM2 logical volume", "Shrink volume"))
         confirm_with_passphrase()
-        self.wait_not_present_with_udev_trigger(vol_tab + " button:contains(Shrink volume)")
+        b.wait_not_present(self.card_button("LVM2 logical volume", "Shrink volume"))
         size = int(m.execute("lvs TEST/vol -o lv_size --noheading --units b --nosuffix"))
         self.assertLess(size, 250000000)
 
+    def testUnsupported(self):
+        m = self.machine
+        b = self.browser
+
+        self.login_and_go("/storage")
+        b.wait_visible(self.card("Storage"))
+        disk = m.add_disk("500M", serial="DISK1")
+        b.wait_visible(self.card_row("Storage", name=f"/dev/{disk['dev']}"))
+
+        m.execute("vgcreate TEST /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_DISK1; udevadm trigger")
+        b.wait_visible(self.card_row("Storage", name="TEST"))
+
+        m.execute("lvcreate TEST -n vol -L 320m")
+        b.wait_visible(self.card_row("Storage", name="vol"))
+
+        self.click_card_row("Storage", name="TEST")
+        b.wait_visible(self.card("LVM2 volume group"))
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 1), "vol")
+
+        m.execute("mkfs.ext4 -L FSYS /dev/TEST/vol")
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 2), "ext4 filesystem")
+
+        def fake_fstype(fstype):
+            # Change fstype via a udev rule
+            m.write("/run/udev/rules.d/99-fake-fstype.rules",
+                    f'SUBSYSTEM=="block", ENV{{ID_FS_LABEL}}=="FSYS", ENV{{ID_FS_TYPE}}="{fstype}"\n')
+            m.execute("udevadm control --reload; udevadm trigger")
+
+        self.addCleanup(m.execute,
+                        "rm /run/udev/rules.d/99-fake-fstype.rules; udevadm control --reload; udevadm trigger")
+
+        def check_btn(title, excuse):
+            btn = self.card_button("LVM2 logical volume", title)
+            b.wait_visible(btn)
+            b.mouse(btn, "mouseenter", 0, 0, 0)
+            b.wait_in_text("#tip-storage", excuse)
+            b.mouse(btn, "mouseleave", 0, 0, 0)
+            b.wait_not_present("#tip-storage")
+
+        fake_fstype("udf")  # UDF is a real filesystem type that UDisks knows about. It can definitely not be resized.
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 2), "udf filesystem")
+        self.click_card_row("LVM2 logical volumes", 1)
+        check_btn("Shrink", "udf can not be resized")
+        check_btn("Grow", "udf can not be resized")
+        b.click(".pf-v6-c-breadcrumb__link:contains('TEST')")
+
+        fake_fstype("fake")  # This is not a real filesystem and UDisks2 knows nothing about it.
+        b.wait_text(self.card_row_col("LVM2 logical volumes", 1, 2), "fake filesystem")
+        self.click_card_row("LVM2 logical volumes", 1)
+        check_btn("Shrink", "fake can not be resized here")
+        check_btn("Grow", "fake can not be resized here")
+        b.click(".pf-v6-c-breadcrumb__link:contains('TEST')")
+
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

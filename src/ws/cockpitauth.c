@@ -1,20 +1,6 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2013 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 #include "config.h"
@@ -23,19 +9,18 @@
 
 #include "cockpitws.h"
 
-#include "websocket/websocket.h"
+#include "websocket.h"
 
 #include "common/cockpitauthorize.h"
 #include "common/cockpitconf.h"
-#include "common/cockpiterror.h"
-#include "common/cockpithacks.h"
+#include "cockpiterror.h"
 #include "common/cockpithex.h"
-#include "common/cockpitjson.h"
+#include "cockpitjson.h"
 #include "common/cockpitmemory.h"
-#include "common/cockpitpipe.h"
-#include "common/cockpitpipetransport.h"
-#include "common/cockpitsystem.h"
-#include "common/cockpitwebserver.h"
+#include "cockpitpipe.h"
+#include "cockpitpipetransport.h"
+#include "cockpitsystem.h"
+#include "cockpitwebserver.h"
 
 #include <sys/socket.h>
 #include <stdlib.h>
@@ -43,13 +28,20 @@
 #include <string.h>
 #include <errno.h>
 
+#include <gio/gunixsocketaddress.h>
+
 #define ACTION_SSH "remote-login-ssh"
 #define ACTION_NONE "none"
 #define LOCAL_SESSION "local-session"
 
+/* we only support beibooting machines with a known/vetted OS, as it's impossible to guarantee
+ * forward compatibility for all pages */
+const gchar *cockpit_ws_ssh_program = "/usr/bin/env python3 -m cockpit.beiboot --remote-bridge=supported --";
+
 /* Some tunables that can be set from tests */
-const gchar *cockpit_ws_session_program = LIBEXECDIR "/cockpit-session";
-const gchar *cockpit_ws_ssh_program = LIBEXECDIR "/cockpit-ssh";
+const gchar *cockpit_ws_session_program = NULL;
+
+#define WS_SESSION_SOCKET "/run/cockpit/session"
 
 /* Timeout of authenticated session when no connections */
 guint cockpit_ws_service_idle = 15;
@@ -115,13 +107,16 @@ typedef struct {
   guint authorize_timeout;
 
   /* An open /login request from client */
-  GSimpleAsyncResult *result;
+  GTask *login_task;
 
   /* An authorization header from client */
   gchar *authorization;
 
   /* An authorize challenge from session */
   JsonObject *authorize;
+
+  /* The failing "init" message from the session */
+  JsonObject *init_failure;
 
   /* The conversation in progress */
   gchar *conversation;
@@ -131,17 +126,14 @@ static void
 cockpit_session_reset (gpointer data)
 {
   CockpitSession *session = data;
-  GSimpleAsyncResult *result;
   char *conversation;
   CockpitAuth *self;
   char *cookie;
 
-  if (session->result)
+  if (session->login_task)
     {
-      result = session->result;
-      session->result = NULL;
-      g_simple_async_result_complete (result);
-      g_object_unref (result);
+      g_autoptr(GTask) task = g_steal_pointer (&session->login_task);
+      g_task_return_boolean (task, TRUE);
     }
 
   if (session->authorization)
@@ -156,6 +148,8 @@ cockpit_session_reset (gpointer data)
   cookie = session->cookie;
   session->cookie = NULL;
   self = session->auth;
+
+  g_clear_pointer (&session->init_failure, json_object_unref);
 
   /* No accessing session after this point */
 
@@ -302,7 +296,7 @@ cockpit_auth_init (CockpitAuth *self)
   self->max_startups_rate = 100;
 }
 
-gchar *
+static gchar *
 cockpit_auth_nonce (CockpitAuth *self)
 {
   const guchar *key;
@@ -405,17 +399,6 @@ out:
   return ret;
 }
 
-static const gchar *
-type_option (const gchar *type,
-             const gchar *option,
-             const gchar *default_str)
-{
-  if (type && cockpit_conf_string (type, option))
-    return cockpit_conf_string (type, option);
-
-  return default_str;
-}
-
 static guint
 timeout_option (const gchar *name,
                 const gchar *type,
@@ -471,16 +454,14 @@ session_child_setup (gpointer data)
 
   close (child->io);
 
-  closefrom (3);
+  close_range (3, ~0U, 0);
 }
 
-static CockpitTransport *
+static CockpitPipe *
 session_start_process (const gchar **argv,
                        const gchar **env,
                        gboolean capture_stderr)
 {
-  CockpitTransport *transport = NULL;
-  CockpitPipe *pipe = NULL;
   GError *error = NULL;
   ChildData child;
   gboolean ret;
@@ -515,29 +496,26 @@ session_start_process (const gchar **argv,
       return NULL;
     }
 
-  pipe = g_object_new (COCKPIT_TYPE_PIPE,
+  return g_object_new (COCKPIT_TYPE_PIPE,
                        "in-fd", fds[1],
                        "out-fd", fds[1],
                        "err-fd", stderr_fd,
                        "pid", pid,
                        "name", argv[0],
                        NULL);
-
-  transport = cockpit_pipe_transport_new (pipe);
-  g_object_unref (pipe);
-
-  return transport;
 }
 
 static void
 send_authorize_reply (CockpitTransport *transport,
                       const gchar *cookie,
-                      const gchar *authorization)
+                      const gchar *authorization,
+                      const gchar *remote_peer)
 {
   const gchar *fields[] = {
     "command", "authorize",
     "cookie", cookie,
     "response", authorization,
+    remote_peer ? "remote-peer" : NULL, remote_peer,
     NULL
   };
 
@@ -627,7 +605,8 @@ reply_authorize_challenge (CockpitSession *session)
   if (cockpit_authorize_type (session->authorization, &authorization_type) &&
       (g_str_equal (authorize_type, "*") || g_str_equal (authorize_type, authorization_type)))
     {
-      send_authorize_reply (session->transport, cookie, session->authorization);
+      const gchar *remote_peer = cockpit_creds_get_rhost (cockpit_web_service_get_creds (session->service));
+      send_authorize_reply (session->transport, cookie, session->authorization, remote_peer);
       cockpit_memory_clear (session->authorization, -1);
       g_free (session->authorization);
       session->authorization = NULL;
@@ -753,7 +732,6 @@ on_transport_control (CockpitTransport *transport,
   const gchar *problem = NULL;
   const gchar *session_id = NULL;
   const gchar *message = NULL;
-  GSimpleAsyncResult *result;
   GError *error = NULL;
   gboolean ret = TRUE;
 
@@ -770,11 +748,9 @@ on_transport_control (CockpitTransport *transport,
           if (!cockpit_json_get_string (options, "message", NULL, &message))
             message = NULL;
           propagate_problem_to_error (session, options, problem, message, &error);
-          if (session->result)
-            {
-              g_simple_async_result_take_error (session->result, error);
-            }
-          else
+          g_clear_pointer (&session->init_failure, json_object_unref);
+          session->init_failure = json_object_ref (options);
+          if (session->login_task == NULL)
             {
               g_message ("ignoring failure from session process: %s", error->message);
               g_error_free (error);
@@ -798,7 +774,7 @@ on_transport_control (CockpitTransport *transport,
 
           /* return a negative answer; we handle unknown hosts interactively, or want to fail on them */
           g_debug ("received x-host-key authorize challenge");
-          send_authorize_reply (session->transport, cookie, "");
+          send_authorize_reply (session->transport, cookie, "", NULL /* does not need remote_peer here */);
           return TRUE;
         }
 
@@ -817,12 +793,13 @@ on_transport_control (CockpitTransport *transport,
       cockpit_transport_close (transport, "protocol-error");
     }
 
-  if (session->result)
+  if (session->login_task)
     {
-      result = session->result;
-      session->result = NULL;
-      g_simple_async_result_complete (result);
-      g_object_unref (result);
+      g_autoptr(GTask) task = g_steal_pointer (&session->login_task);
+      if (error)
+        g_task_return_error (task, error);
+      else
+        g_task_return_boolean (task, TRUE);
     }
 
   return ret;
@@ -834,7 +811,6 @@ on_transport_closed (CockpitTransport *transport,
                      gpointer user_data)
 {
   CockpitSession *session = user_data;
-  GSimpleAsyncResult *result;
   CockpitPipe *pipe;
   GError *error = NULL;
   gint status = 0;
@@ -852,7 +828,9 @@ on_transport_closed (CockpitTransport *transport,
 
       if (cockpit_pipe_get_pid (pipe, NULL))
         status = cockpit_pipe_exit_status (pipe);
-      g_debug ("%s: authentication process exited: %d; problem %s", session->name, status, problem);
+
+      g_debug ("%s: authentication process exited: %d; problem %s; have authorize challenge? %i",
+              session->name, status, problem, session->authorize != NULL);
 
       if (captured_error)
         {
@@ -861,17 +839,22 @@ on_transport_closed (CockpitTransport *transport,
         }
       /* we get "access-denied" both if cockpit-session cannot execute cockpit-bridge (common case)
        * and if cockpit-session itself is not executable (corner case, messed up install) */
-      else if (problem && (!session->authorize || g_strcmp0 (problem, "access-denied") != 0))
+      if (!session->authorize)
+        {
+          g_set_error (&error, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                       "Authentication not available");
+        }
+      else if (g_strcmp0 (problem, "access-denied") == 0)
+        {
+          g_set_error (&error, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                       "Authentication failed");
+        }
+      else
         {
           g_set_error (&error, COCKPIT_ERROR, COCKPIT_ERROR_FAILED,
                        g_strcmp0 (problem, "no-cockpit") == 0
                            ? "The cockpit package is not installed"
                            : "Internal error in login process");
-        }
-      else
-        {
-          g_set_error (&error, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
-                       "Authentication failed");
         }
     }
 
@@ -882,13 +865,10 @@ on_transport_closed (CockpitTransport *transport,
                    "Authentication internal error");
     }
 
-  if (session->result)
+  if (session->login_task)
     {
-      result = session->result;
-      session->result = NULL;
-      g_simple_async_result_take_error (result, error);
-      g_simple_async_result_complete (result);
-      g_object_unref (result);
+      g_autoptr(GTask) task = g_steal_pointer (&session->login_task);
+      g_task_return_error (task, error);
     }
   else
     {
@@ -913,7 +893,6 @@ build_session_credentials (CockpitAuth *self,
   char *raw = NULL;
 
   GBytes *password = NULL;
-  gchar *remote_peer = NULL;
   gchar *csrf_token = NULL;
 
   superuser = cockpit_web_request_lookup_header (request, "X-Superuser");
@@ -947,7 +926,7 @@ build_session_credentials (CockpitAuth *self,
         }
     }
 
-  remote_peer = cockpit_web_request_get_remote_address (request);
+  g_autofree gchar *remote_peer = cockpit_web_request_get_remote_address (request);
   csrf_token = cockpit_auth_nonce (self);
 
   creds = cockpit_creds_new (application,
@@ -958,7 +937,6 @@ build_session_credentials (CockpitAuth *self,
                              COCKPIT_CRED_SUPERUSER, superuser,
                              NULL);
 
-  g_free (remote_peer);
   if (raw)
     {
       cockpit_memory_clear (raw, strlen (raw));
@@ -996,6 +974,12 @@ on_web_service_idling (CockpitWebService *service,
 
   if (session->timeout_tag)
     g_source_remove (session->timeout_tag);
+
+  if (!g_strcmp0 (session->cookie, LOCAL_SESSION))
+    {
+      g_debug ("local session is idle, keeping");
+      return;
+    }
 
   g_debug ("session is idle");
 
@@ -1063,111 +1047,121 @@ cockpit_session_launch (CockpitAuth *self,
                         const gchar *application,
                         GError **error)
 {
-  CockpitTransport *transport = NULL;
-  CockpitSession *session = NULL;
-  CockpitCreds *creds = NULL;
-  gboolean capture_stderr = FALSE;
+  g_return_val_if_fail (type != NULL, NULL);
 
-  const gchar *host;
-  const gchar *action;
-  const gchar *command;
-  const gchar *section;
-
-  gchar **env = g_get_environ ();
-
-  const gchar *argv[] = {
-    "command",
-    "host",
-     NULL,
-  };
-
-  host = application_parse_host (application);
-  action = type_option (type, "action", "localhost");
+  const gchar *host = application_parse_host (application);
+  const gchar *action = cockpit_conf_string (type, "action");
   if (g_strcmp0 (action, ACTION_NONE) == 0)
     {
       g_set_error (error, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
                    "Authentication disabled");
-      goto out;
+      return NULL;
+    }
+
+  if (host && !cockpit_conf_bool ("WebService", "LoginTo", TRUE)) {
+      g_set_error (error, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                   "Direct remote login is disabled");
+      return NULL;
     }
 
   /* These are the credentials we'll carry around for this session */
-  creds = build_session_credentials (self, request, application, host, type, authorization);
+  g_autoptr(CockpitCreds) creds = build_session_credentials (self, request, application, host, type, authorization);
 
+  const gchar *section;
   if (host)
     section = COCKPIT_CONF_SSH_SECTION;
-  else if (self->login_loopback && g_strcmp0 (type, "basic") == 0)
+  else if (self->login_loopback && g_str_equal (type, "basic"))
     section = COCKPIT_CONF_SSH_SECTION;
   else if (g_strcmp0 (action, ACTION_SSH) == 0)
     section = COCKPIT_CONF_SSH_SECTION;
   else
     section = type;
 
-  const gchar *program_default = NULL;
-  if (g_strcmp0 (section, COCKPIT_CONF_SSH_SECTION) == 0)
+  const gchar *command = cockpit_conf_string (section, "Command");
+  const gchar *unix_path = cockpit_conf_string (section, "UnixPath");
+
+  gboolean capture_stderr = FALSE;
+  if (g_str_equal (section, COCKPIT_CONF_SSH_SECTION))
     {
       if (!host)
-        host = type_option (COCKPIT_CONF_SSH_SECTION, "host", "127.0.0.1");
+        host = cockpit_conf_string (COCKPIT_CONF_SSH_SECTION, "host") ?: "127.0.0.1";
 
       /* We capture stderr only for Cockpit Client; we don't want to
        * send log messages to potential remote attackers.
+       *
+       * Only do that if COCKPIT_DEBUG is off, though: otherwise the
+       * stderr is going to be too long to make sense of in the browser.
        */
-      capture_stderr = cockpit_conf_bool ("WebService", "X-For-CockpitClient", FALSE);
-      program_default = cockpit_ws_ssh_program;
+      if (g_getenv("COCKPIT_DEBUG") == NULL)
+          capture_stderr = cockpit_conf_bool ("WebService", "X-For-CockpitClient", FALSE);
+
+      if (command == NULL && unix_path == NULL)
+        command = cockpit_ws_ssh_program;
     }
-  else if (type && (g_str_equal (type, "basic") ||
-                    g_str_equal (type, "negotiate") ||
-                    g_str_equal (type, "tls-cert")))
+  else if (g_str_equal (type, "basic") ||
+           g_str_equal (type, "negotiate") ||
+           g_str_equal (type, "tls-cert"))
     {
-      program_default = cockpit_ws_session_program;
+      if (command == NULL && unix_path == NULL)
+        {
+          if (cockpit_ws_session_program)
+            command = cockpit_ws_session_program;
+          else
+            unix_path = WS_SESSION_SOCKET;
+        }
     }
 
-  command = type_option (section, "command", program_default);
+  g_autoptr(CockpitPipe) pipe = NULL;
+  if (command != NULL)
+    {
+      g_auto(GStrv) env = g_get_environ ();
+      if (g_strcmp0 (cockpit_web_request_lookup_header (request, "X-SSH-Connect-Unknown-Hosts"), "yes") == 0)
+        {
+          env = g_environ_setenv (env, "COCKPIT_SSH_CONNECT_TO_UNKNOWN_HOSTS",
+                                  "1",
+                                  TRUE);
+        }
 
-  if (!command)
+      /* split the command from the config */
+      gint argc;
+      g_auto(GStrv) argv = NULL;
+      if (!g_shell_parse_argv (command, &argc, &argv, error))
+        return NULL;
+
+      /* append the host */
+      argv = g_renew (char *, argv, argc + 1 + 1);
+      argv[argc++] = g_strdup (host ?: "localhost");
+      argv[argc] = NULL;
+
+      pipe = session_start_process ((const gchar **) argv, (const gchar **)env, capture_stderr);
+    }
+  else if (unix_path != NULL)
+    {
+      g_autoptr(GSocketAddress) address = g_unix_socket_address_new (unix_path);
+      pipe = cockpit_pipe_connect (unix_path, address);
+    }
+  else
     {
       g_set_error (error, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
                    "Authentication disabled");
-      goto out;
+      return NULL;
     }
 
-  if (cockpit_creds_get_rhost (creds))
-    {
-      env = g_environ_setenv (env, "COCKPIT_REMOTE_PEER",
-                              cockpit_creds_get_rhost (creds),
-                              TRUE);
-    }
-  if (g_strcmp0 (cockpit_web_request_lookup_header (request, "X-SSH-Connect-Unknown-Hosts"), "yes") == 0)
-    {
-      env = g_environ_setenv (env, "COCKPIT_SSH_CONNECT_TO_UNKNOWN_HOSTS",
-                              "1",
-                              TRUE);
-    }
-
-  argv[0] = command;
-  argv[1] = host ? host : "localhost";
-
-  transport = session_start_process (argv, (const gchar **)env, capture_stderr);
-  if (!transport)
+  if (!pipe)
     {
       g_set_error (error, COCKPIT_ERROR, COCKPIT_ERROR_FAILED,
                    "Authentication failed to start");
-      goto out;
+      return NULL;
     }
 
-  session = cockpit_session_create (self, argv[0], creds, transport);
+  g_autoptr(CockpitTransport) transport = cockpit_pipe_transport_new (pipe);
+  CockpitSession *session = cockpit_session_create (self, cockpit_pipe_get_name (pipe), creds, transport);
 
   /* How long to wait for the auth process to send some data */
   session->authorize_timeout = timeout_option ("timeout", section, cockpit_ws_auth_process_timeout);
 
   /* How long to wait for a response from the client to a auth prompt */
   session->client_timeout = timeout_option ("response-timeout", section, cockpit_ws_auth_response_timeout);
-
-out:
-  g_strfreev (env);
-  if (creds)
-    cockpit_creds_unref (creds);
-  if (transport)
-    g_object_unref (transport);
 
   return session;
 }
@@ -1257,12 +1251,37 @@ base64_decode_string (const char *enc)
 }
 
 static CockpitSession *
+session_for_cookie_value (CockpitAuth *self,
+                          const gchar *cookie_value)
+{
+  gchar *decoded = NULL;
+  const char *prefix = "v=2;k=";
+  CockpitSession *ret = NULL;
+
+  g_return_val_if_fail (self != NULL, FALSE);
+
+  if (cookie_value)
+    {
+      decoded = base64_decode_string (cookie_value);
+      if (decoded != NULL)
+        {
+          if (g_str_has_prefix (decoded, prefix))
+            ret = g_hash_table_lookup (self->sessions, decoded);
+          else
+            g_debug ("invalid or unsupported cookie: %s", decoded);
+
+          g_free (decoded);
+        }
+    }
+
+  return ret;
+}
+
+static CockpitSession *
 session_for_request (CockpitAuth *self,
                      CockpitWebRequest *request)
 {
-  gchar *cookie = NULL;
   gchar *raw = NULL;
-  const char *prefix = "v=2;k=";
   CockpitSession *ret = NULL;
   gchar *application;
   gchar *cookie_name = NULL;
@@ -1275,23 +1294,12 @@ session_for_request (CockpitAuth *self,
 
   cookie_name = application_cookie_name (application);
   raw = cockpit_web_request_parse_cookie (request, cookie_name);
-  if (raw)
-    {
-      cookie = base64_decode_string (raw);
-      if (cookie != NULL)
-        {
-          if (g_str_has_prefix (cookie, prefix))
-            ret = g_hash_table_lookup (self->sessions, cookie);
-          else
-            g_debug ("invalid or unsupported cookie: %s", cookie);
+  ret = session_for_cookie_value (self, raw);
 
-          /* We must never find the default session based on a cookie */
-          g_assert (!ret || !g_str_equal (ret->cookie, LOCAL_SESSION));
-          g_assert (!ret || !g_str_equal (ret->name, LOCAL_SESSION));
-          g_free (cookie);
-        }
-      g_free (raw);
-    }
+  /* We must never find the default session based on a cookie */
+  g_assert (!ret || !g_str_equal (ret->cookie, LOCAL_SESSION));
+  g_assert (!ret || !g_str_equal (ret->name, LOCAL_SESSION));
+  g_free (raw);
 
   /* Check for a default session for auto-login */
   if (!ret)
@@ -1324,6 +1332,13 @@ cockpit_auth_check_cookie (CockpitAuth *self,
     }
 }
 
+gboolean
+cockpit_auth_is_valid_cookie_value (CockpitAuth *self,
+                                    const gchar *cookie_value)
+{
+  return session_for_cookie_value (self, cookie_value) != NULL;
+}
+
 void
 cockpit_auth_local_async (CockpitAuth *self,
                           const gchar *user,
@@ -1354,23 +1369,11 @@ cockpit_auth_local_async (CockpitAuth *self,
   session->cookie = g_strdup (LOCAL_SESSION);
   g_hash_table_insert (self->sessions, session->cookie, session);
 
-  session->result = g_simple_async_result_new (G_OBJECT (self), callback, user_data,
-                                               cockpit_auth_local_async);
+  session->login_task = g_task_new (self, NULL, callback, user_data);
 
   g_free (csrf_token);
   g_object_unref (transport);
   cockpit_creds_unref (creds);
-}
-
-gboolean
-cockpit_auth_local_finish (CockpitAuth *self,
-                           GAsyncResult *result,
-                           GError **error)
-{
-  g_return_val_if_fail (g_simple_async_result_is_valid (result, G_OBJECT (self),
-                        cockpit_auth_local_async), FALSE);
-
-  return g_simple_async_result_propagate_error (G_SIMPLE_ASYNC_RESULT (result), error);
 }
 
 /*
@@ -1419,7 +1422,6 @@ cockpit_auth_login_async (CockpitAuth *self,
                           GAsyncReadyCallback callback,
                           gpointer user_data)
 {
-  g_autoptr(GSimpleAsyncResult) result = NULL;
   CockpitSession *session;
   GError *error = NULL;
   g_autofree gchar *type = NULL;
@@ -1431,15 +1433,13 @@ cockpit_auth_login_async (CockpitAuth *self,
 
   self->startups++;
 
-  result = g_simple_async_result_new (G_OBJECT (self), callback, user_data,
-                                      cockpit_auth_login_async);
+  g_autoptr(GTask) task = g_task_new (self, NULL, callback, user_data);
 
   if (!can_start_auth (self))
     {
       g_message ("Request dropped; too many startup connections: %u", self->startups);
-      g_simple_async_result_set_error (result, COCKPIT_ERROR, COCKPIT_ERROR_FAILED,
-                                       "Connection closed by host");
-      g_simple_async_result_complete_in_idle (result);
+      g_task_return_new_error (task, COCKPIT_ERROR, COCKPIT_ERROR_FAILED,
+                               "Connection closed by host");
       goto out;
     }
 
@@ -1466,18 +1466,16 @@ cockpit_auth_login_async (CockpitAuth *self,
 
       if (!authorization)
         {
-          g_simple_async_result_set_error (result, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
-                                           "Authentication required");
-          g_simple_async_result_complete_in_idle (result);
+          g_task_return_new_error (task, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                                   "Authentication required");
           goto out;
         }
     }
 
   if (!application)
     {
-      g_simple_async_result_set_error (result, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
-                                       "Application required");
-      g_simple_async_result_complete_in_idle (result);
+      g_task_return_new_error (task, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                               "Application required");
       goto out;
     }
 
@@ -1486,37 +1484,35 @@ cockpit_auth_login_async (CockpitAuth *self,
       session = g_hash_table_lookup (self->conversations, conversation);
       if (!session)
         {
-          g_simple_async_result_set_error (result, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
-                                           "Invalid conversation token");
-          g_simple_async_result_complete_in_idle (result);
+          g_task_return_new_error (task, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                                   "Invalid conversation token");
           goto out;
         }
 
-      g_simple_async_result_set_op_res_gpointer (result, cockpit_session_ref (session), cockpit_session_unref);
+      g_task_set_task_data (task, cockpit_session_ref (session), cockpit_session_unref);
     }
   else
     {
       session = cockpit_session_launch (self, request, type, authorization, application, &error);
       if (!session)
         {
-          g_simple_async_result_take_error (result, error);
-          g_simple_async_result_complete_in_idle (result);
+          g_task_return_error (task, error);
           goto out;
         }
-      g_simple_async_result_set_op_res_gpointer (result, session, cockpit_session_unref);
+      g_task_set_task_data (task, session, cockpit_session_unref);
     }
 
   cockpit_session_reset (session);
-  session->result = g_object_ref (result);
+  session->login_task = g_steal_pointer (&task);
 
   session->authorization = authorization;
   authorization = NULL;
 
   if (conversation && !reply_authorize_challenge (session))
     {
-      g_simple_async_result_set_error (result, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
-                                       "Invalid conversation reply");
-      g_simple_async_result_complete_in_idle (result);
+      g_autoptr(GTask) task = g_steal_pointer (&session->login_task);
+      g_task_return_new_error (task, COCKPIT_ERROR, COCKPIT_ERROR_AUTHENTICATION_FAILED,
+                               "Invalid conversation reply");
       goto out;
     }
 
@@ -1534,27 +1530,21 @@ cockpit_auth_login_finish (CockpitAuth *self,
                            GHashTable *headers,
                            GError **error)
 {
-  JsonObject *body = NULL;
-  CockpitCreds *creds = NULL;
-  CockpitSession *session = NULL;
-  gboolean force_secure;
-  gchar *cookie_name;
-  gchar *cookie_b64;
-  gchar *header;
-  gchar *id;
+  g_autoptr(JsonObject) body = NULL;
 
-  g_return_val_if_fail (g_simple_async_result_is_valid (result, G_OBJECT (self),
-                        cockpit_auth_login_async), NULL);
+  g_return_val_if_fail (g_task_is_valid (result, self), NULL);
 
-  g_object_ref (result);
-  session = g_simple_async_result_get_op_res_gpointer (G_SIMPLE_ASYNC_RESULT (result));
+  CockpitSession *session = g_task_get_task_data (G_TASK (result));
 
-  if (g_simple_async_result_propagate_error (G_SIMPLE_ASYNC_RESULT (result), error))
-    goto out;
+  if (!g_task_propagate_boolean (G_TASK (result), error))
+    {
+      if (session != NULL)
+        body = g_steal_pointer (&session->init_failure);
+      goto out;
+    }
 
   g_return_val_if_fail (session != NULL, NULL);
-  g_return_val_if_fail (session->result == NULL, NULL);
-
+  g_return_val_if_fail (session->login_task == NULL, NULL);
   cockpit_session_reset (session);
 
   if (session->authorize)
@@ -1574,32 +1564,36 @@ cockpit_auth_login_finish (CockpitAuth *self,
     {
       /* Start off in the idling state, and begin a timeout during which caller must do something else */
       on_web_service_idling (session->service, session);
-      creds = cockpit_web_service_get_creds (session->service);
+      CockpitCreds *creds = cockpit_web_service_get_creds (session->service);
 
-      id = cockpit_auth_nonce (self);
+      g_autofree gchar *id = cockpit_auth_nonce (self);
       session->cookie = g_strdup_printf ("v=2;k=%s", id);
       g_hash_table_insert (self->sessions, session->cookie, cockpit_session_ref (session));
-      g_free (id);
 
       if (headers)
         {
+          gboolean force_secure;
+
           if (self->flags & COCKPIT_AUTH_FOR_TLS_PROXY)
             force_secure = TRUE;
           else
             force_secure = connection ? !G_IS_SOCKET_CONNECTION (connection) : TRUE;
-          cookie_name = application_cookie_name (cockpit_creds_get_application (creds));
-          cookie_b64 = g_base64_encode ((guint8 *)session->cookie, strlen (session->cookie));
-          header = g_strdup_printf ("%s=%s; Path=/; SameSite=Strict;%s HttpOnly",
-                                    cookie_name, cookie_b64,
-                                    force_secure ? " Secure;" : "");
-          g_free (cookie_b64);
-          g_free (cookie_name);
-          g_hash_table_insert (headers, g_strdup ("Set-Cookie"), header);
+
+          g_autofree gchar *cookie_name = application_cookie_name (cockpit_creds_get_application (creds));
+          g_autofree gchar *cookie_b64 = g_base64_encode ((guint8 *)session->cookie, strlen (session->cookie));
+          g_hash_table_insert (headers, g_strdup ("Set-Cookie"),
+                               g_strdup_printf ("%s=%s; Path=/; SameSite=Strict;%s HttpOnly",
+                                                cookie_name, cookie_b64, force_secure ? " Secure;" : ""));
         }
 
       if (body)
         json_object_unref (body);
       body = cockpit_creds_to_json (creds);
+
+      /* Successful login */
+      g_info ("User %s logged into session %s",
+              cockpit_creds_get_user (creds),
+              cockpit_web_service_get_id (session->service));
     }
   else
     {
@@ -1609,15 +1603,8 @@ cockpit_auth_login_finish (CockpitAuth *self,
 
 out:
   self->startups--;
-  g_object_unref (result);
 
-  /* Successful login */
-  if (creds)
-    g_info ("User %s logged into session %s",
-            cockpit_creds_get_user (creds),
-            cockpit_web_service_get_id (session->service));
-
-  return body;
+  return g_steal_pointer (&body);
 }
 
 CockpitAuth *

@@ -1,29 +1,15 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2018 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from 'cockpit';
 import * as service from 'service';
 import { debounce } from 'throttle-debounce';
-import * as utils from './utils';
+import * as utils from './utils.js';
 
 const firewall = {
-    owner: null,
+    owner: undefined,
     installed: true,
     enabled: false,
     readonly: true,
@@ -38,6 +24,7 @@ const firewall = {
         'dmz', 'work', 'home', 'internal', 'trusted'],
     defaultZone: null,
     availableInterfaces: [],
+    ready: false
 };
 
 cockpit.event_target(firewall);
@@ -49,11 +36,17 @@ utils.list_interfaces().then(interfaces => {
 const firewalld_service = service.proxy('firewalld');
 let firewalld_dbus = null;
 
+function debug() {
+    if (window.debugging === "all" || window.debugging?.includes("firewalld")) // not-covered: debugging
+        console.debug("firewalld:", ...arguments); // not-covered: debugging
+}
+
 firewall.debouncedGetZones = debounce(300, () => {
-    getZones()
-            .then(() => getServices())
-            .then(() => firewall.debouncedEvent('changed'))
-            .catch(error => console.warn(error));
+    if (firewalld_dbus)
+        getZones()
+                .then(() => getServices())
+                .then(() => firewall.debouncedEvent('changed'))
+                .catch(error => console.warn(error));
 });
 
 /* As certain dbus signal callbacks might change the firewall frequently
@@ -67,31 +60,23 @@ firewall.debouncedGetServices = debounce(300, () => {
     getServices().then(() => firewall.debouncedEvent('changed'));
 });
 
-function initFirewalldDbus() {
-    firewalld_dbus = cockpit.dbus('org.fedoraproject.FirewallD1', { superuser: "try" });
+function initFirewalldDbus(owner) {
+    debug("initializing D-Bus connection", owner);
+    firewall.owner = owner;
+    firewall.enabled = !!owner;
 
-    firewalld_dbus.addEventListener('owner', (event, owner) => {
-        if (firewall.owner == owner)
-            return;
+    firewall.zones = {};
+    firewall.activeZones = new Set();
+    firewall.services = {};
+    firewall.enabledServices = new Set();
 
-        firewall.owner = owner;
-        firewall.enabled = !!owner;
+    if (!firewall.enabled) {
+        firewall.ready = true;
+        firewall.dispatchEvent('changed');
+        return;
+    }
 
-        firewall.zones = {};
-        firewall.activeZones = new Set();
-        firewall.services = {};
-        firewall.enabledServices = new Set();
-
-        if (!firewall.enabled) {
-            firewall.dispatchEvent('changed');
-            return;
-        }
-
-        getZones()
-                .then(() => getServices())
-                .then(() => firewall.debouncedEvent('changed'))
-                .catch(error => console.warn(error));
-    });
+    firewalld_dbus = cockpit.dbus(owner, { superuser: "try", track: true });
 
     firewalld_dbus.subscribe({
         interface: 'org.fedoraproject.FirewallD1.zone',
@@ -187,20 +172,27 @@ function initFirewalldDbus() {
         path: '/org/fedoraproject/FirewallD1',
         member: 'SourceRemoved'
     }, () => firewall.debouncedGetZones());
+
+    getZones()
+            .then(() => getServices())
+            .catch(error => console.warn(error))
+            .then(() => { firewall.ready = true })
+            .then(() => firewall.debouncedEvent('changed'));
 }
 
 firewalld_service.addEventListener('changed', () => {
     const installed = !!firewalld_service.exists;
+    const is_running = firewalld_service.state === 'running';
 
-    /* HACK: cockpit.dbus() remains dead for non-activatable names, so reinitialize it if the service gets enabled and started
-     * See https://github.com/cockpit-project/cockpit/pull/9125 */
-    if (!firewall.enabled && firewalld_service.state == 'running')
-        initFirewalldDbus();
-
-    if (firewall.installed == installed)
+    // we get lots of these events, for internal property changes; filter interesting changes
+    if (is_running === firewalld_service.prev_running && firewall.installed === installed)
         return;
-
     firewall.installed = installed;
+    firewalld_service.prev_running = is_running;
+
+    debug("systemd service changed: exists", firewalld_service.exists, "state", firewalld_service.state,
+          "firewall.enabled:", JSON.stringify(firewall.enabled));
+
     firewall.dispatchEvent('changed');
 });
 
@@ -211,6 +203,7 @@ function getZones() {
             .then(reply => fetchZoneInfos(Object.keys(reply[0])))
             .then(zones => {
                 firewall.activeZones = new Set(zones.map(z => z.id));
+                debug("getActiveZones succeeded:", JSON.stringify([...firewall.activeZones]));
             })
             .then(() => firewalld_dbus.call('/org/fedoraproject/FirewallD1',
                                             'org.fedoraproject.FirewallD1',
@@ -306,19 +299,18 @@ function fetchZoneInfos(zones) {
             return info;
         }
         return firewalld_dbus.call('/org/fedoraproject/FirewallD1',
-                                   'org.fedoraproject.FirewallD1',
-                                   'getZoneSettings', [zone])
-                .then(reply => {
-                    const [, name, description, , target, services, ports, , , , interfaces, source] = reply[0];
+                                   'org.fedoraproject.FirewallD1.zone',
+                                   'getZoneSettings2', [zone])
+                .then(([zoneInfo]) => {
                     const info = {
                         id: zone,
-                        name: name,
-                        description: description,
-                        target: target,
-                        services: services,
-                        ports: ports.map(p => ({ port: p[0], protocol: p[1] })),
-                        interfaces: interfaces,
-                        source: source,
+                        name: (zoneInfo.short || {}).v,
+                        description: (zoneInfo.description || {}).v,
+                        target: (zoneInfo.target || {}).v,
+                        services: ((zoneInfo.services || {}).v || []),
+                        ports: ((zoneInfo.ports || {}).v || []).map(p => ({ port: p[0], protocol: p[1] })),
+                        interfaces: ((zoneInfo.interfaces || {}).v || []),
+                        source: ((zoneInfo.sources || {}).v || []),
                     };
                     firewall.zones[zone] = info;
                     return info;
@@ -326,13 +318,76 @@ function fetchZoneInfos(zones) {
     }));
 }
 
-initFirewalldDbus();
+/* We watch the name owner explicitly.
+
+   The org.fedoraproject.FirewallD service might appear on D-Bus only
+   some time after the firewalld.service is active and thus we want to
+   only try connecting to it once we know that it is definitely there.
+   However, while cockpit.dbus() does work with services that
+   disappear and then reappear on the bus while the channel is open,
+   it doesn't work with names that are not present when the channel is
+   initially opened (see
+   https://github.com/cockpit-project/cockpit/pull/9125).
+
+   Thus, we track the name explicitly via the org.freedesktop.DBus
+   API.
+ */
+
+function dbus_watch_name_owner(name, owner_callback) {
+    const bus = cockpit.dbus('org.freedesktop.DBus', { superuser: "try" });
+    let owner = null;
+
+    function owner_changed(new_owner) {
+        if (new_owner !== owner) {
+            owner = new_owner;
+            owner_callback(owner);
+        }
+    }
+
+    bus.subscribe({
+        path: "/org/freedesktop/DBus",
+        interface: "org.freedesktop.DBus",
+        member: "NameOwnerChanged",
+        arg0: name,
+    }, (_path, _iface, _member, [_name, _old_owner, new_owner]) => {
+        owner_changed(new_owner);
+    });
+
+    bus.call(
+        "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+        [name]
+    )
+            .then(([owner]) => {
+                owner_changed(owner);
+            })
+            .catch(ex => {
+                if (ex.name === "org.freedesktop.DBus.Error.NameHasNoOwner")
+                    owner_changed("");
+                else
+                    throw ex;
+            });
+}
+
+dbus_watch_name_owner('org.fedoraproject.FirewallD1', initFirewalldDbus);
 
 cockpit.spawn(['sh', '-c', 'pkcheck --action-id org.fedoraproject.FirewallD1.all --process $$ --allow-user-interaction 2>&1'], { superuser: "try" })
-        .done(() => {
+        .then(() => {
             firewall.readonly = false;
             firewall.debouncedEvent('changed');
             firewall.debouncedGetZones();
+        })
+        .catch(error => {
+            console.log("pkcheck failed", error);
+
+            // Fall back to cockpit.permissions, "pkcheck" might not be available,
+            // always allow edits by admins
+            const permission = cockpit.permission({ admin: true });
+            const update_permissions = () => {
+                firewall.readonly = !permission.allowed;
+                firewall.debouncedEvent('changed');
+                firewall.debouncedGetZones();
+            };
+            permission.addEventListener("changed", update_permissions);
         });
 
 firewall.enable = () => firewalld_service.enable().then(() => firewalld_service.start());
@@ -373,6 +428,17 @@ firewall.removeService = (zone, service) => {
                                               'removeService', [service]));
 };
 
+firewall.removePort = (zone, port, protocol) => {
+    return firewalld_dbus.call('/org/fedoraproject/FirewallD1',
+                               'org.fedoraproject.FirewallD1.zone',
+                               'removePort', [zone, port, protocol])
+            .then(reply => firewalld_dbus.call('/org/fedoraproject/FirewallD1/config',
+                                               'org.fedoraproject.FirewallD1.config',
+                                               'getZoneByName', [zone]))
+            .then(path => firewalld_dbus.call(path[0], 'org.fedoraproject.FirewallD1.config.zone',
+                                              'removePort', [port, protocol]));
+};
+
 /*
  * Create new firewalld service.
  *
@@ -390,8 +456,30 @@ firewall.createService = (service, ports, zones, desc = "") => {
     });
     return firewalld_dbus.call('/org/fedoraproject/FirewallD1/config',
                                'org.fedoraproject.FirewallD1.config',
-                               'addService', [service, ["", "", desc, ports, [], {}, [], []]])
+                               'addService2', [service, { description: { t: 's', v: desc }, ports: { t: 'a(ss)', v: ports } }])
             .then(() => firewall.reload());
+};
+
+/*
+ * Edit firewalld service.
+ *
+ * Returns a promise that resolves when the service is edited.
+ */
+firewall.editService = (service, ports, desc = "") => {
+    return firewalld_dbus.call('/org/fedoraproject/FirewallD1/config',
+                               'org.fedoraproject.FirewallD1.config',
+                               'getServiceByName', [service])
+            .then(path => firewalld_dbus.call(path[0],
+                                              'org.fedoraproject.FirewallD1.config.service',
+                                              'update2', [{ description: { t: 's', v: desc }, ports: { t: 'a(ss)', v: ports } }])
+                    .then(() => {
+                        // No signal for updated service so we need to manually update it
+                        firewall.services[service].description = desc;
+                        firewall.services[service].ports = ports.map(port => ({ port: port[0], protocol: port[1] }));
+                        firewall.debouncedEvent('changed');
+                        return firewall.reload();
+                    })
+            );
 };
 
 /*
@@ -448,14 +536,7 @@ firewall.activateZone = (zone, interfaces, sources) => {
 
         return firewalld_dbus.call(path[0],
                                    'org.fedoraproject.FirewallD1.config.zone',
-                                   'getSettings', [])
-                .then(settings => {
-                    settings[0][10] = interfaces;
-                    settings[0][11] = sources;
-                    return firewalld_dbus.call(path[0],
-                                               'org.fedoraproject.FirewallD1.config.zone',
-                                               'update', [settings[0]]);
-                });
+                                   'update2', [{ interfaces: { t: 'as', v: interfaces }, sources: { t: 'as', v: sources } }]);
     });
     return p;
 };
@@ -463,7 +544,7 @@ firewall.activateZone = (zone, interfaces, sources) => {
 /*
  * A zone is considered deactivated when it has no interfaces or sources.
  */
-firewall.deactiveateZone = (zone) => {
+firewall.deactivateZone = (zone) => {
     const zoneObject = firewall.zones[zone];
     let promises = zoneObject.interfaces.map(i => firewalld_dbus.call('/org/fedoraproject/FirewallD1',
                                                                       'org.fedoraproject.FirewallD1.zone',
@@ -489,14 +570,7 @@ firewall.deactiveateZone = (zone) => {
 
         return firewalld_dbus.call(path[0],
                                    'org.fedoraproject.FirewallD1.config.zone',
-                                   'getSettings', [])
-                .then(settings => {
-                    settings[0][10] = [];
-                    settings[0][11] = [];
-                    return firewalld_dbus.call(path[0],
-                                               'org.fedoraproject.FirewallD1.config.zone',
-                                               'update', [settings[0]]);
-                });
+                                   'update2', [{ interfaces: { t: 'as', v: [] }, sources: { t: 'as', v: [] } }]);
     });
 
     return p.catch(error => console.warn(error));

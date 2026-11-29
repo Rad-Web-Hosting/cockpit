@@ -1,162 +1,95 @@
-#!/usr/bin/env node
+#!/usr/bin/python3
+#
+# Copyright (C) 2025 Red Hat, Inc.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
-/*
- * Extracts translatable strings from manifest.json files.
- *
- */
 
-function fatal(message, code) {
-    console.log((filename || "manifest2po") + ": " + message);
-    process.exit(code || 1);
-}
+import argparse
+import json
+import pathlib
+from collections import defaultdict
+from collections.abc import Iterable
+from typing import Any
 
-const fs = require('fs');
-const path = require('path');
-const { ArgumentParser } = require('argparse');
+PO_HEADER = r"""msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE_VERSION\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Generator: Cockpit manifest2po\n"
+"""
 
-const parser = new ArgumentParser()
-parser.add_argument('-d', '--directory', { help: "Base directory for input files" })
-parser.add_argument('-o', '--output', { help: 'Output file', required: true })
-parser.add_argument('files', { nargs: '+', help: "One or more input files", metavar: "FILE" })
-const args = parser.parse_args()
 
-var input = args.files;
-var entries = { };
+def get_docs_strings(docs: list[dict[str, str]]) -> Iterable[str]:
+    for doc in docs:
+        assert 'label' in doc, 'doc entry without label'
+        yield doc['label']
 
-/* Filename being parsed */
-var filename = null;
 
-/* Now process each file in turn */
-step();
+def get_keyword_strings(keywords: list[dict[str, list[str]]]) -> Iterable[str]:
+    for keyword in keywords:
+        assert 'matches' in keyword, 'keywords entry without matches'
+        for match in keyword['matches']:
+            yield match
 
-function step() {
-    filename = input.shift();
-    if (filename === undefined) {
-        finish();
-        return;
-    }
 
-    if (path.basename(filename) != "manifest.json")
-        return step();
+def get_menu_strings(menu: dict[str, Any]) -> Iterable[str]:
+    for entry in menu.values():
+        if label := entry.get('label'):
+            yield label
+        if keywords := entry.get('keywords'):
+            yield from get_keyword_strings(keywords)
+        if docs := entry.get('docs'):
+            yield from get_docs_strings(docs)
 
-    /* Qualify the filename if necessary */
-    var full = filename;
-    if (args.directory)
-        full = path.join(args.directory, filename);
 
-    fs.readFile(full, { encoding: "utf-8"}, function(err, data) {
-        if (err)
-            fatal(err.message);
+def get_bridges_strings(bridges: list[dict[str, str]]) -> Iterable[str]:
+    for bridge in bridges:
+        if label := bridge.get('label'):
+            yield label
 
-        // There are variables which when not substituted can cause JSON.parse to fail
-        // Dummy replace them. None variable is going to be translated anyway
-        safe_data = data.replace(/\@.+?\@/gi, 1);
-        process_manifest(JSON.parse(safe_data));
 
-        return step();
-    });
-}
+def get_manifest_strings(manifest: dict[str, Any]) -> Iterable[str]:
+    if menu := manifest.get('menu'):
+        yield from get_menu_strings(menu)
+    if tools := manifest.get('tools'):
+        yield from get_menu_strings(tools)
+    if bridges := manifest.get('bridges'):
+        yield from get_bridges_strings(bridges)
 
-function process_manifest(manifest) {
-    if (manifest.menu)
-        process_menu(manifest.menu);
-    if (manifest.tools)
-        process_menu(manifest.tools);
-}
 
-function process_keywords(keywords) {
-    keywords.forEach(v => {
-        v.matches.forEach(keyword =>
-            push({
-                msgid: keyword,
-                locations: [ filename + ":0" ]
-            })
-        );
-    });
-}
+def main() -> None:
+    parser = argparse.ArgumentParser(prog='manifest2po',
+                                     description='Extracts translatable strings from manifest.json files')
+    parser.add_argument('-d', '--directory', help='Base directory for input files')
+    parser.add_argument('-o', '--output', help='Output files', required=True)
+    parser.add_argument('files', nargs='+', help='One or more input files', type=pathlib.Path, metavar='FILE')
 
-function process_docs(docs) {
-    docs.forEach(doc => {
-        push({
-            msgid: doc.label,
-            locations: [ filename + ":0" ]
-        })
-    });
-}
+    args = parser.parse_args()
+    strings = defaultdict[str, set[str]](set)
 
-function process_menu(menu) {
-    for (var m in menu) {
-        if (menu[m].label) {
-            push({
-                msgid: menu[m].label,
-                locations: [ filename + ":0" ]
-            });
-        }
-        if (menu[m].keywords)
-            process_keywords(menu[m].keywords);
-        if (menu[m].docs)
-            process_docs(menu[m].docs);
-    }
-}
+    files: Iterable[pathlib.Path] = args.files
+    for file in files:
+        if file.name != 'manifest.json':
+            continue
 
-/* Push an entry onto the list */
-function push(entry) {
-    var key = entry.msgid + "\0" + entry.msgid_plural + "\0" + entry.msgctxt;
-    var prev = entries[key];
-    if (prev) {
-        prev.locations = prev.locations.concat(entry.locations);
-    } else {
-        entries[key] = entry;
-    }
-}
+        # Qualify the filename if necessary
+        full_path = args.directory / file if args.directory else file
+        with open(full_path, 'r') as fp:
+            manifest = json.load(fp)
+            for msgid in get_manifest_strings(manifest):
+                strings[msgid].add(str(file))
 
-/* Escape a string for inclusion in po file */
-function escape(string) {
-    var bs = string.split('\\').join('\\\\').split('"').join('\\"');
-    return bs.split("\n").map(function(line) {
-        return '"' + line + '"';
-    }).join("\n");
-}
+    # Write PO file
+    with open(args.output, 'w') as fp:
+        fp.write(PO_HEADER)
+        for msgid in strings:
+            manifest_filenames = ' '.join([f'{fname}:0' for fname in sorted(strings[msgid])])
+            fp.write(f"\n#: {manifest_filenames}\n")
+            fp.write(f'msgid "{msgid}"\n')
+            fp.write('msgstr ""\n')
 
-/* Finish by writing out the strings */
-function finish() {
-    var result = [
-        'msgid ""',
-        'msgstr ""',
-        '"Project-Id-Version: PACKAGE_VERSION\\n"',
-        '"MIME-Version: 1.0\\n"',
-        '"Content-Type: text/plain; charset=UTF-8\\n"',
-        '"Content-Transfer-Encoding: 8bit\\n"',
-        '"X-Generator: Cockpit manifest2po\\n"',
-        '',
-    ];
 
-    var msgid, entry;
-    for (msgid in entries) {
-        entry = entries[msgid];
-        result.push('#: ' + entry.locations.join(" "));
-        if (entry.msgctxt)
-            result.push('msgctxt ' + escape(entry.msgctxt));
-        result.push('msgid ' + escape(entry.msgid));
-        if (entry.msgid_plural) {
-            result.push('msgid_plural ' + escape(entry.msgid_plural));
-            result.push('msgstr[0] ""');
-            result.push('msgstr[1] ""');
-        } else {
-            result.push('msgstr ""');
-        }
-        result.push('');
-    }
-
-    var data = result.join('\n');
-    if (!args.output) {
-        process.stdout.write(data);
-        process.exit(0);
-    } else {
-        fs.writeFile(args.output, data, function(err) {
-            if (err)
-                fatal(err.message);
-            process.exit(0);
-        });
-    }
-}
+if __name__ == "__main__":
+    main()

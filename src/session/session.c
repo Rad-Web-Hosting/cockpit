@@ -1,20 +1,6 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2013 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 #include "config.h"
@@ -33,6 +19,7 @@
 #include <fcntl.h>
 
 static char *last_txt_msg = NULL;
+static char *last_err_msg = NULL;
 static char *conversation = NULL;
 
 /* This program opens a session for a given user and runs the bridge in
@@ -42,6 +29,9 @@ static char *conversation = NULL;
 
 #define COCKPIT_KTAB PACKAGE_SYSCONF_DIR "/cockpit/krb5.keytab"
 
+/* exit status if cockpit-bridge binary does not exist */
+#define EXIT_NOT_FOUND 127
+
 static gss_cred_id_t creds = GSS_C_NO_CREDENTIAL;
 
 /* Environment variables to transfer */
@@ -50,7 +40,6 @@ static const char *env_names[] = {
   "G_MESSAGES_DEBUG",
   "G_SLICE",
   "PATH",
-  "COCKPIT_REMOTE_PEER",
   NULL
 };
 
@@ -136,8 +125,6 @@ pam_conv_func (int num_msg,
                void *appdata_ptr)
 {
   char **password = (char **)appdata_ptr;
-  char *authorization = NULL;
-  char *prompt_resp = NULL;
 
   /* For keeping track of messages returned by PAM */
   char *err_msg = NULL;
@@ -216,8 +203,11 @@ pam_conv_func (int num_msg,
               txt_msg = NULL;
             }
 
-          authorization = read_authorize_response (msg[i]->msg);
-          prompt_resp = cockpit_authorize_parse_x_conversation (authorization, NULL);
+          char *authorization = read_authorize_response (msg[i]->msg);
+          char *response = get_authorize_key (authorization, "response", true);
+          char *prompt_resp = cockpit_authorize_parse_x_conversation (response, NULL);
+          cockpit_memory_clear (response, -1);
+          free (response);
 
           debug ("got prompt response");
           if (prompt_resp)
@@ -231,8 +221,7 @@ pam_conv_func (int num_msg,
               success = 0;
             }
 
-          if (authorization)
-            cockpit_memory_clear (authorization, -1);
+          cockpit_memory_clear (authorization, -1);
           free (authorization);
         }
     }
@@ -373,15 +362,14 @@ open_session (pam_handle_t *pamh)
 }
 
 __attribute__((__noreturn__)) static void
-exit_init_problem (int result_code)
+exit_pam_init_problem (int result_code)
 {
   const char *problem = NULL;
   const char *message = NULL;
-  char *payload = NULL;
 
   assert (result_code != PAM_SUCCESS);
 
-  debug ("writing init problem %d", result_code);
+  debug ("writing PAM init problem %d", result_code);
 
   if (result_code == PAM_AUTH_ERR || result_code == PAM_USER_UNKNOWN)
     problem = "authentication-failed";
@@ -397,15 +385,7 @@ exit_init_problem (int result_code)
   else
     message = pam_strerror (NULL, result_code);
 
-  if (asprintf (&payload, "\n{\"command\":\"init\",\"version\":1,\"problem\":\"%s\",\"message\":\"%s\"}",
-                problem, message) < 0)
-    errx (EX, "couldn't allocate memory for message");
-
-  if (cockpit_frame_write (STDOUT_FILENO, (unsigned char *)payload, strlen (payload)) < 0)
-    err (EX, "couldn't write init message");
-
-  free (payload);
-  exit (5);
+  exit_init_problem (problem, message);
 }
 
 static pam_handle_t *
@@ -418,6 +398,8 @@ perform_basic (const char *rhost,
   char *user = NULL;
   int res;
 
+  assert (rhost != NULL);
+  assert (authorization != NULL);
 
   debug ("basic authentication");
 
@@ -426,7 +408,7 @@ perform_basic (const char *rhost,
   if (password == NULL)
     {
       debug ("bad basic auth input");
-      exit_init_problem (PAM_BUF_ERR);
+      exit_pam_init_problem (PAM_BUF_ERR);
     }
 
   conv.appdata_ptr = &password;
@@ -455,7 +437,7 @@ perform_basic (const char *rhost,
 
   /* Our exit code is a PAM code */
   if (res != PAM_SUCCESS)
-    exit_init_problem (res);
+    exit_pam_init_problem (res);
 
   return pamh;
 }
@@ -504,6 +486,7 @@ map_gssapi_to_local (gss_name_t name,
             }
           else
             {
+              assert (display.value != NULL);
               str = strndupx (display.value, display.length); /* display names are not allowed to contain \0 */
               if (getpwnam (str))
                 {
@@ -576,12 +559,14 @@ perform_gssapi (const char *rhost,
   gss_ctx_id_t context = GSS_C_NO_CONTEXT;
   gss_OID mech_type = GSS_C_NO_OID;
   pam_handle_t *pamh = NULL;
-  char *response = NULL;
   char *challenge;
   OM_uint32 flags = 0;
   char *str = NULL;
   OM_uint32 caps = 0;
   int res;
+
+  assert (rhost != NULL);
+  assert (authorization != NULL);
 
   res = PAM_AUTH_ERR;
 
@@ -645,11 +630,17 @@ perform_gssapi (const char *rhost,
       input.length = 0;
 
       debug ("need to continue gssapi negotiation");
-      response = read_authorize_response ("negotiate");
+      char *authorize = read_authorize_response ("negotiate");
+      char *response = get_authorize_key (authorize, "response", false);
+      cockpit_memory_clear (authorize, -1);
+      free (authorize);
+
       input.value = cockpit_authorize_parse_negotiate (response, &input.length);
       if (response)
-        cockpit_memory_clear (response, -1);
-      free (response);
+        {
+          cockpit_memory_clear (response, -1);
+          free (response);
+        }
     }
 
   str = map_gssapi_to_local (name, mech_type);
@@ -688,7 +679,7 @@ out:
   free (str);
 
   if (res != PAM_SUCCESS)
-    exit_init_problem (res);
+    exit_pam_init_problem (res);
 
   return pamh;
 }
@@ -753,6 +744,9 @@ perform_tlscert (const char *rhost,
   pam_handle_t *pamh;
   int res;
 
+  assert (rhost != NULL);
+  assert (authorization != NULL);
+
   debug ("start tls-cert authentication for cockpit-ws %u", getppid ());
 
   /* True, otherwise we wouldn't be here. */
@@ -760,8 +754,7 @@ perform_tlscert (const char *rhost,
   const char *client_certificate_filename = authorization + 9;
 
   char *username = cockpit_session_client_certificate_map_user (client_certificate_filename);
-  if (username == NULL)
-    exit_init_problem (PAM_AUTH_ERR);
+  assert (username != NULL);
 
   res = pam_start ("cockpit", username, &conv, &pamh);
   if (res != PAM_SUCCESS)
@@ -778,7 +771,7 @@ perform_tlscert (const char *rhost,
 
   /* Our exit code is a PAM code */
   if (res != PAM_SUCCESS)
-    exit_init_problem (res);
+    exit_pam_init_problem (res);
 
   return pamh;
 }
@@ -856,7 +849,12 @@ user_has_valid_login_shell (const char **envp)
   wstatus = spawn_and_wait (argv, envp, remap_fds, 3, pwd->pw_uid, pwd->pw_gid);
   debug ("user_has_valid_login_shell: exited with status %x", wstatus);
   close (devnull);
-  return WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 71;
+  if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 71)
+      return true;
+
+  warnx ("User %s shell (%s) does not understand 'exit 71', unsupported with Cockpit",
+         pwd->pw_name, pwd->pw_shell);
+  return false;
 }
 
 static void
@@ -867,7 +865,7 @@ save_environment (void)
 
   /* Force save our default path */
   if (!getenv ("COCKPIT_TEST_KEEP_PATH"))
-    setenv ("PATH", DEFAULT_PATH, 1);
+    setenv ("PATH", DEFAULT_SESSION_PATH, 1);
 
   for (i = 0, j = 0; env_names[i] != NULL; i++)
     {
@@ -889,14 +887,22 @@ pass_to_child (int signo)
     kill (child, signo);
 }
 
+static void
+on_authorize_timeout (int signo)
+{
+  /* Can't use errx() here: https://man7.org/linux/man-pages/man7/signal-safety.7.html */
+  static const char msg[] = "timed out waiting for authorize response\n";
+  /* ignore write errors(-Wunused-result); if that fails, we can do absolutely nothing about it */
+  (void) !write (STDERR_FILENO, msg, sizeof (msg) - 1);
+  _exit(EX);
+}
+
 int
 main (int argc,
       char **argv)
 {
   pam_handle_t *pamh = NULL;
   OM_uint32 minor;
-  const char *rhost;
-  char *authorization;
   char *type = NULL;
   const char **env;
   char *ccache = NULL;
@@ -907,16 +913,16 @@ main (int argc,
   if (isatty (0))
     errx (2, "this command is not meant to be run from the console");
 
-  /* COMPAT: argv[1] used ot be used, but is now ignored */
+  /* COMPAT: argv[1] used to be used, but is now ignored */
   if (argc != 1 && argc != 2)
     errx (2, "invalid arguments to cockpit-session");
 
+  /* the initial authorization response should not take forever, time-bound it to guard
+   * against hacking/PID recycling attempts */
+  sigaction (SIGALRM, &(struct sigaction) { .sa_handler = on_authorize_timeout, .sa_flags = 0 }, NULL);
+  alarm (60);  /* like cockpit_ws_auth_response_timeout on the ws side */
+
   program_name = basename (argv[0]);
-
-  /* Cleanup the umask */
-  umask (077);
-
-  rhost = getenv ("COCKPIT_REMOTE_PEER") ?: "";
 
   save_environment ();
 
@@ -928,17 +934,11 @@ main (int argc,
         err (1, "couldn't clear environment");
 
       /* set a minimal environment */
-      setenv ("PATH", DEFAULT_PATH, 1);
+      setenv ("PATH", DEFAULT_SESSION_PATH, 1);
 
       if (setgid (0) != 0 || setuid (0) != 0)
         err (1, "couldn't switch permissions correctly");
     }
-
-  signal (SIGALRM, SIG_DFL);
-  signal (SIGQUIT, SIG_DFL);
-  signal (SIGTSTP, SIG_IGN);
-  signal (SIGHUP, SIG_IGN);
-  signal (SIGPIPE, SIG_IGN);
 
   cockpit_authorize_logger (authorize_logger, DEBUG_SESSION);
 
@@ -948,19 +948,31 @@ main (int argc,
   write_control_end ();
 
   /* And get back the authorization header */
-  authorization = read_authorize_response ("authorization");
-  if (!cockpit_authorize_type (authorization, &type))
-    errx (EX, "invalid authorization header received");
-
-  if (strcmp (type, "basic") == 0)
-    pamh = perform_basic (rhost, authorization);
-  else if (strcmp (type, "negotiate") == 0)
-    pamh = perform_gssapi (rhost, authorization);
-  else if (strcmp (type, "tls-cert") == 0)
-    pamh = perform_tlscert (rhost, authorization);
-
+  char *authorization = read_authorize_response ("authorization");
+  char *remote_peer = get_authorize_key (authorization, "remote-peer", false);
+  /* the functions below require a non-NULL rhost */
+  const char *rhost = remote_peer ?: "";
+  debug ("initial authorize response rhost: %s", rhost);
+  char *response = get_authorize_key (authorization, "response", true);
   cockpit_memory_clear (authorization, -1);
   free (authorization);
+
+  if (!cockpit_authorize_type (response, &type))
+    errx (EX, "invalid authorization header received");
+
+  /* stop time-bounding */
+  alarm (0);
+  sigaction (SIGALRM, &(struct sigaction) { .sa_handler = SIG_DFL, .sa_flags = 0 }, NULL);
+
+  if (strcmp (type, "basic") == 0)
+    pamh = perform_basic (rhost, response);
+  else if (strcmp (type, "negotiate") == 0)
+    pamh = perform_gssapi (rhost, response);
+  else if (strcmp (type, "tls-cert") == 0)
+    pamh = perform_tlscert (rhost, response);
+
+  cockpit_memory_clear (response, -1);
+  free (response);
 
   if (!pamh)
     errx (2, "unrecognized authentication method: %s", type);
@@ -1001,11 +1013,18 @@ main (int argc,
         err (EX, "%s: can't init groups", pwd->pw_name);
 
       if (!user_has_valid_login_shell (env))
-        exit_init_problem (PAM_PERM_DENIED);
+        {
+          const char *msg = "\n{\"command\":\"init\",\"version\":1,\"problem\":\"unsupported-shell\"}";
+          if (cockpit_frame_write (STDOUT_FILENO, (unsigned char *)msg, strlen (msg)) < 0)
+            err (EX, "couldn't write init message");
+
+          exit_pam_init_problem (PAM_PERM_DENIED);
+        }
 
       signal (SIGTERM, pass_to_child);
       signal (SIGINT, pass_to_child);
       signal (SIGQUIT, pass_to_child);
+      signal (SIGHUP, pass_to_child);
 
       FILE *login_messages = cockpit_json_print_open_memfd ("cockpit login messages", 1);
 
@@ -1021,6 +1040,7 @@ main (int argc,
       signal (SIGTERM, SIG_DFL);
       signal (SIGINT, SIG_DFL);
       signal (SIGQUIT, SIG_DFL);
+      signal (SIGHUP, SIG_DFL);
 
       close (login_messages_fd);
 
@@ -1038,8 +1058,26 @@ main (int argc,
       status = spawn_and_wait (bridge_argv, env, NULL, -1, pwd->pw_uid, pwd->pw_gid);
     }
 
+
+  /* translate no-cockpit error for the UI, as the precise status cannot be propagated
+   * through the session Unix socket */
+  if (WIFEXITED (status) && WEXITSTATUS (status) == EXIT_NOT_FOUND)
+    {
+      debug ("bridge exited with status %d, no-cockpit", status);
+      const char *no_cockpit = "\n{\"command\":\"init\",\"version\":1,\"problem\":\"no-cockpit\",\"message\":\"cockpit-bridge not found\"}";
+      if (cockpit_frame_write (STDOUT_FILENO, (unsigned char *)no_cockpit, strlen (no_cockpit)) < 0)
+          err (EX, "couldn't write init message");
+    }
+  else
+    {
+      debug ("bridge exited with status %d", status);
+    }
+
   pam_end (pamh, PAM_SUCCESS);
 
+  rhost = NULL;
+  free (remote_peer);
+  remote_peer = NULL;
   free (last_err_msg);
   last_err_msg = NULL;
   free (last_txt_msg);

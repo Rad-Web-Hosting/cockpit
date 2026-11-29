@@ -1,27 +1,13 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2018 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from "cockpit";
 const _ = cockpit.gettext;
 
-export const cpu_ram_info = address =>
-    cockpit.spawn(["cat", "/proc/meminfo", "/proc/cpuinfo"], { host: address })
+export const cpu_ram_info = () =>
+    cockpit.spawn(["cat", "/proc/meminfo", "/proc/cpuinfo"])
             .then(text => {
                 const info = { };
                 const memtotal_match = text.match(/MemTotal:[^0-9]*([0-9]+) [kK]B/);
@@ -42,11 +28,15 @@ export const cpu_ram_info = address =>
                 let model_match = text.match(/^model name\s*:\s*(.*)$/m);
                 if (!model_match)
                     model_match = text.match(/^cpu\s*:\s*(.*)$/m); // PowerPC
+                if (!model_match)
+                    model_match = text.match(/^vendor_id\s*:\s*(.*)$/m); // s390x
+                if (!model_match)
+                    model_match = text.match(/^Model Name\s*:\s*(.*)$/m); // LoongArch
                 if (model_match)
                     info.cpu_model = model_match[1];
 
                 info.cpus = 0;
-                const re = /^processor\s*:/gm;
+                const re = /^(processor|cpu number)\s*:/gm;
                 while (re.test(text))
                     info.cpus += 1;
                 return info;
@@ -95,7 +85,7 @@ const chassis_types = [
 
 function parseDMIFields(text) {
     const info = {};
-    text.split("\n").map(line => {
+    text.split("\n").forEach(line => {
         const sep = line.indexOf(':');
         if (sep <= 0)
             return;
@@ -115,34 +105,21 @@ function parseDMIFields(text) {
     return info;
 }
 
-const dmi_info_promises = { };
-
-export function dmi_info(address) {
-    let pr = dmi_info_promises[address];
-    if (!pr) {
-        const dfd = cockpit.defer();
-        dmi_info_promises[address] = pr = dfd.promise();
-
-        cockpit.spawn(["grep", "-r", ".", "/sys/class/dmi/id"], { err: "message", superuser: "try" })
-                .done(output => dfd.resolve(parseDMIFields(output)))
-                .fail((exception, output) => {
-                    // the grep often/usually exits with 2, that's okay as long as we find *some* information
-                    if (!exception.problem && output)
-                        dfd.resolve(parseDMIFields(output));
-                    else
-                        dfd.reject(exception.message);
-                });
-    }
-    return pr;
+export function dmi_info() {
+    // the grep often/usually exits with 2, that's okay as long as we find *some* information
+    return cockpit.script("grep -r . /sys/class/dmi/id || true", null,
+                          { err: "message", superuser: "try" })
+            .then((output) => parseDMIFields(output));
 }
 
 // decode a binary Uint8Array with a trailing null byte
 function decode_proc_str(s) {
-    return cockpit.utf8_decoder().decode(s.slice(0, -1));
+    return new TextDecoder().decode(s.slice(0, -1));
 }
 
 export function devicetree_info() {
-    let model, serial;
+    let model;
+    let serial;
 
     return Promise.all([
         // these succeed with content === null if files are absent
@@ -168,7 +145,7 @@ const udevPropertyRE = /^E: (\w+)=(.*)$/;
 
 function parseUdevDB(text) {
     const info = {};
-    text.split("\n\n").map(paragraph => {
+    text.split("\n\n").forEach(paragraph => {
         let syspath = null;
         const props = {};
 
@@ -176,7 +153,7 @@ function parseUdevDB(text) {
         if (!paragraph)
             return;
 
-        paragraph.split("\n").map(line => {
+        paragraph.split("\n").forEach(line => {
             let match = line.match(udevPathRE);
             if (match) {
                 syspath = match[1];
@@ -195,16 +172,9 @@ function parseUdevDB(text) {
     return info;
 }
 
-const udev_info_promises = { };
-
-export function udev_info(address) {
-    let pr = udev_info_promises[address];
-    if (!pr) {
-        udev_info_promises[address] = pr = cockpit.spawn(
-            ["udevadm", "info", "--export-db"], { err: "message" })
-                .then(output => parseUdevDB(output));
-    }
-    return pr;
+export function udev_info() {
+    return cockpit.spawn(["udevadm", "info", "--export-db"], { err: "message" })
+            .then(output => parseUdevDB(output));
 }
 
 const memoryRE = /^([ \w]+): (.*)/;
@@ -212,7 +182,7 @@ const memoryRE = /^([ \w]+): (.*)/;
 // Process the dmidecode output and create a mapping of locator to DIMM properties
 function parseMemoryInfo(text) {
     const info = {};
-    text.split("\n\n").map(paragraph => {
+    text.split("\n\n").forEach(paragraph => {
         let locator = null;
         let bankLocator = null;
         const props = {};
@@ -220,7 +190,7 @@ function parseMemoryInfo(text) {
         if (!paragraph)
             return;
 
-        paragraph.split("\n").map(line => {
+        paragraph.split("\n").forEach(line => {
             line = line.trim();
             const match = line.match(memoryRE);
             if (match)
@@ -249,13 +219,13 @@ function processMemory(info) {
         }
 
         let memoryTechnology = memoryProperty["Memory technology"];
-        if (!memoryTechnology || memoryTechnology == "<OUT OF SPEC>")
+        if (!memoryTechnology || memoryTechnology === "<OUT OF SPEC>")
             memoryTechnology = _("Unknown");
 
         let memoryRank = memoryProperty.Rank || _("Unknown");
-        if (memoryRank == 1)
+        if (memoryRank === "1")
             memoryRank = _("Single rank");
-        if (memoryRank == 2)
+        if (memoryRank === "2")
             memoryRank = _("Dual rank");
 
         memoryArray.push({
@@ -263,7 +233,7 @@ function processMemory(info) {
             technology: memoryTechnology,
             type: memoryProperty.Type || _("Unknown"),
             size: memorySize,
-            state: memoryProperty["Total Width"] == "Unknown" ? _("Absent") : _("Present"),
+            state: memoryProperty["Total Width"] === "Unknown" ? _("Absent") : _("Present"),
             rank: memoryRank,
             speed: memoryProperty.Speed || _("Unknown")
         });
@@ -272,14 +242,7 @@ function processMemory(info) {
     return memoryArray;
 }
 
-const memory_info_promises = {};
-
-export function memory_info(address) {
-    let pr = memory_info_promises[address];
-    if (!pr) {
-        memory_info_promises[address] = pr = cockpit.spawn(
-            ["dmidecode", "-t", "memory"], { environ: ["LC_ALL=C"], err: "message", superuser: "try" })
-                .then(output => parseMemoryInfo(output));
-    }
-    return pr;
+export function memory_info() {
+    return cockpit.spawn(["dmidecode", "-t", "memory"], { environ: ["LC_ALL=C"], err: "message", superuser: "try" })
+            .then(output => parseMemoryInfo(output));
 }

@@ -1,32 +1,18 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2015 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
-
-import parent
-from testlib import *
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
 
-@nondestructive
-@skipImage("No tuned packaged", "fedora-coreos", "arch")
-@skipDistroPackage()
-class TestTuned(MachineCase):
+import testlib
 
-    def testBasic(self):
+
+@testlib.nondestructive
+@testlib.skipOstree("No tuned packaged")
+class TestTuned(testlib.MachineCase):
+
+    def testBasic(self) -> None:
         b = self.browser
         m = self.machine
 
@@ -42,7 +28,7 @@ class TestTuned(MachineCase):
 
         self.login_and_go("/system")
 
-        def check_status_tooltip(expected):
+        def check_status_tooltip(expected: str) -> None:
             b.mouse("#tuned-status-button", "mouseenter")
             b.wait_text("#tuned-status-tooltip", expected)
             # move mouse away again, to let the tooltip disappear and update
@@ -67,40 +53,38 @@ class TestTuned(MachineCase):
 
         b.wait_text('#tuned-status-button', recommended_profile)
         b.click('#tuned-status-button')
-        title_selector = ".pf-c-modal-box__header:contains('Change performance profile')"
-        b.wait_visible(title_selector)
-        body_selector = ".pf-c-modal-box:contains('Change performance profile')"
-        b.wait_visible(f"{body_selector} li > button.pf-m-selected p")
+        b.wait_text(".pf-v6-c-modal-box__title-text", "Change performance profile")
+        b.wait_visible(".pf-v6-c-modal-box li > button.pf-m-selected p")
 
         # Make sure we see the recommended profile and its badges
-        b.wait_in_text(f"{body_selector} li > button.pf-m-selected p", recommended_profile)
-        b.wait_visible(f"{body_selector} li > button.pf-m-selected .pf-c-label:contains('recommended')")
-        b.wait_visible(f"{body_selector} li > button.pf-m-selected .pf-c-label:contains('active')")
+        b.wait_in_text(".pf-v6-c-modal-box li > button.pf-m-selected p", recommended_profile)
+        b.wait_visible(".pf-v6-c-modal-box li > button.pf-m-selected .pf-v6-c-label:contains('recommended')")
+        b.wait_visible(".pf-v6-c-modal-box li > button.pf-m-selected .pf-v6-c-label:contains('active')")
 
-        b.click(f"{body_selector} li > button p:contains('balanced')")
-        b.wait_visible(f"{body_selector} li > button.pf-m-selected p:contains('balanced')")
+        b.click(".pf-v6-c-modal-box li[data-value='desktop'] > button")
+        b.wait_in_text(".pf-v6-c-modal-box li > button.pf-m-selected p", "desktop")
 
-        b.click(f"{body_selector} button.pf-m-primary")
-        b.wait_not_present(title_selector)
+        b.click(".pf-v6-c-modal-box button.pf-m-primary")
+        b.wait_not_present(".pf-v6-c-modal-box")
 
-        b.wait_text('#tuned-status-button', "balanced")
+        b.wait_text('#tuned-status-button', "desktop")
         check_status_tooltip("This system is using a custom profile")
 
         # Check the status of tuned, it should show the profile
         output = m.execute("tuned-adm active 2>&1 || true")
-        self.assertIn("balanced", output)
+        self.assertIn("desktop", output)
         output = m.execute("systemctl status tuned")
         self.assertIn("enabled;", output)
 
         # Now disable tuned
         b.click('#tuned-status-button')
-        b.wait_visible(title_selector)
-        b.wait_visible(f"{body_selector} li > button.pf-m-selected p")
+        b.wait_text(".pf-v6-c-modal-box__title-text", "Change performance profile")
+        b.wait_visible(".pf-v6-c-modal-box li > button.pf-m-selected p")
 
-        b.click(f"{body_selector} li > button p:contains('None')")
-        b.wait_visible(f"{body_selector} li > button.pf-m-selected p:contains('None')")
-        b.click(f"{body_selector} button.pf-m-primary")
-        b.wait_not_present(title_selector)
+        b.click(".pf-v6-c-modal-box li > button p:contains('None')")
+        b.wait_in_text(".pf-v6-c-modal-box li > button.pf-m-selected p", "None")
+        b.click(".pf-v6-c-modal-box button.pf-m-primary")
+        b.wait_not_present(".pf-v6-c-modal-box")
 
         b.wait_text('#tuned-status-button', "none")
 
@@ -112,7 +96,7 @@ class TestTuned(MachineCase):
 
         # Click on the button again
         b.click('#tuned-status-button')
-        b.wait_visible(title_selector)
+        b.wait_text(".pf-v6-c-modal-box__title-text", "Change performance profile")
 
         # Tuned should still be disabled
         output = m.execute("systemctl status tuned")
@@ -120,4 +104,4 @@ class TestTuned(MachineCase):
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

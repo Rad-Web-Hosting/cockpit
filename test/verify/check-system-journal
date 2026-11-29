@@ -1,37 +1,22 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2013 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
-import parent
-from testlib import *
+
 import time
 
-sleep_crash_list_sel = "#journal-box .cockpit-logline .cockpit-log-message:contains('(sleep) crashed in')"
+import testlib
 
 
-@skipDistroPackage()
-class TestJournal(MachineCase):
+class TestJournal(testlib.MachineCase):
     def setUp(self):
         super().setUp()
         self.test_start_time = self.machine.execute("date +%s").strip()
 
     def injectExtras(self):
-        self.browser.inject_js("""
+        self.browser.eval_js("""
         ph_get_log_lines = function () {
             var lines = [ ];
             var panels = ph_find('.cockpit-log-panel').childNodes;
@@ -46,7 +31,7 @@ class TestJournal(MachineCase):
                     var count = '';
                     if (e.querySelectorAll('.cockpit-log-service-container').length > 0) {
                         ident = e.querySelector('.cockpit-log-service-reduced').textContent;
-                        count = e.querySelector('.pf-c-badge').textContent;
+                        count = e.querySelector('.pf-v6-c-badge').textContent;
                     } else {
                         ident = e.querySelector('.cockpit-log-service');
                         ident = ident ? ident.textContent : "";
@@ -62,18 +47,8 @@ class TestJournal(MachineCase):
         }
         """)
 
-    def crash(self):
-        self.allow_core_dumps = True
-
-        m = self.machine
-
-        m.execute("ulimit -c unlimited")
-        sleep = m.spawn("sleep 1m", "sleep.log")
-        m.execute("kill -SEGV %d" % (sleep))
-
     def testBasic(self):
         b = self.browser
-        b.wait_timeout(120)
 
         m = self.machine
 
@@ -117,13 +92,13 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
           if (expected.length != lines.length)
             return false;
           for (i = 0; i < expected.length; i++)
-            if (JSON.stringify(expected[i]) != JSON.stringify(lines[i]))
+            if (!new RegExp(JSON.stringify(expected[i])).test(JSON.stringify(lines[i])))
               return false;
           return true;
         })""", expected)
 
         def wait_journal_empty():
-            b.wait_in_text(".pf-c-empty-state__body", "Can not find any logs using the current combination of filters.")
+            b.wait_in_text(".pf-v6-c-empty-state__body", "Can not find any logs using the current combination of filters.")
 
         b.go("#/?priority=debug&service=log123.service")
         wait_journal_empty()
@@ -179,16 +154,9 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         wait_journal_empty()
 
         def wait_slow10():
-            systemd_version = int(m.execute("systemctl --version | awk '{print $2; exit}'").strip())
-
-            if systemd_version >= 248:
-                # changed in https://github.com/systemd/systemd/commit/f5ec78e503
-                stop_message = "Deactivated successfully."
-            else:
-                stop_message = "Succeeded."
-
-            wait_log_lines([["systemd", "slow10.service: " + stop_message, ""], ["sh", "SLOW", "10"],
-                            ["systemd", "Started Slowly log 10 identical lines.", ""]])
+            with b.wait_timeout(30):
+                wait_log_lines([["systemd", "slow10.service: Deactivated successfully.", ""], ["sh", "SLOW", "10"],
+                                ["systemd", "Started.*Slowly log 10 identical lines.", ""]])
 
         def wait_log_present(message):
             b.wait_visible(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{message}')")
@@ -213,25 +181,42 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         wait_log_present("JUST ERROR")
 
         # We cannot open this select with tests but we need to wait until it gets loaded
-        b.select_PF4("#journal-identifier-menu .pf-c-select__toggle", "just-a-service")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", "just-a-service")
         wait_log_not_present("JUST ERROR")
         wait_log_present("THE SERVICE")
-        b.select_PF4("#journal-identifier-menu .pf-c-select__toggle", "All")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", "All")
         wait_log_present("JUST ERROR")
         wait_log_present("THE SERVICE")
 
-        self.browser.select_PF4("#journal-prio-menu", "Error and above")
+        b.select_PF("#journal-prio-menu", "Error and above")
         wait_log_not_present("THE SERVICE")
         wait_log_present("JUST ERROR")
-        b.select_PF4("#journal-identifier-menu .pf-c-select__toggle", "check-journal")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", "check-journal")
         b.wait_not_present("#journal-identifier-menu + ul button:contains('just-a-service')")
 
         b.go("#/?tag=test-stream&priority=notice")
         wait_journal_empty()
 
+        # Verify the filter panel
+        b.assert_pixels("#journal", "journal-filters-panel", skip_layouts=["mobile"])
+
         # Test inline help
         b.click("#journal-grep button[aria-label='Open advanced search']")
         b.wait_val("#journal-cmd-copy input", "journalctl --no-tail --since=-24hours --priority=notice --reverse -- SYSLOG_IDENTIFIER=test-stream")
+        b.click("#journal-grep button[aria-label='Open advanced search']")
+        b.wait_not_present("#journal-cmd-copy")
+
+        # Test popover in advanced search
+        b.click("#journal-grep button[aria-label='Open advanced search']")
+        b.assert_pixels(".pf-v6-c-panel", "logs-filter-panel", skip_layouts=["mobile"])
+
+        b.click("label[for='since_0'] button.log-text-filter-popover-button")
+        b.wait_text(".pf-v6-c-popover__title-text", "Start showing entries on or newer than the specified date.")
+        # FIXME: Closing the popover with the X button also closes the whole search form (just not with ph_mouse)
+        # b.click(".pf-v6-c-popover__close button")
+        # Thus close the popover the same way as we opened it, with the (i) icon
+        b.click("label[for='since_0'] button.log-text-filter-popover-button")
+        b.wait_not_present(".pf-v6-c-popover")
         b.click("#journal-grep button[aria-label='Open advanced search']")
         b.wait_not_present("#journal-cmd-copy")
 
@@ -242,13 +227,13 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 2')")
 
         b.click("#journal-follow:contains('Pause')")
-        b.wait_visible("#journal-follow:contains('Resume')")
+        b.wait_in_text("#journal-follow", "Resume")
         m.execute("logger --tag test-stream Message 3")
         time.sleep(3)
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 3')")
 
         b.click("#journal-follow:contains('Resume')")
-        b.wait_visible("#journal-follow:contains('Pause')")
+        b.wait_in_text("#journal-follow", "Pause")
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 3')")
         # This fails if all logs are reloaded
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 1')")
@@ -258,16 +243,18 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         # Test message filtering
 
         b.focus("#journal-grep input")
-        b.key_press("1")
+
+        b.input_text("1")
         b.click("#journal-grep button[aria-label=Search]")
 
-        b.wait_js_cond('window.location.hash === "#/?priority=notice&tag=test-stream&grep=1"')
+        b.wait_js_cond('window.location.hash === "#/?grep=1&priority=notice&tag=test-stream"')
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 2')")
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 3')")
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 1')")
 
         b.focus("#journal-grep input")
-        b.key_press("\bm.*[2-5]")
+        b.key("Backspace")
+        b.input_text("m.*[2-5]")
         b.click("#journal-grep button[aria-label=Search]")
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 1')")
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 2')")
@@ -284,7 +271,7 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 6')")
 
         b.focus("#journal-grep input")
-        b.key_press("FOO=bar [5-6]")
+        b.input_text("FOO=bar [5-6]")
         b.click("#journal-grep button[aria-label=Search]")
         b.wait_val("#journal-grep input", "priority:err identifier:logger FOO=bar [5-6]")
 
@@ -293,28 +280,30 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 5')")
 
         b.focus("#journal-grep input")
-        b.key_press("\b" * 13 + "[5-6]")
+        b.key("Backspace", 13)
+        b.input_text("[5-6]")
         b.click("#journal-grep button[aria-label=Search]")
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 4')")
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 6')")
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 5')")
 
         # Test filters
-        b.select_PF4("#logs-predefined-filters", "Current boot")
+        b.select_PF("#logs-predefined-filters", "Current boot")
         b.wait_val("#journal-grep input", "priority:err identifier:logger boot:0 [5-6]")
 
-        b.select_PF4("#logs-predefined-filters", "Previous boot")
+        b.select_PF("#logs-predefined-filters", "Previous boot")
         b.wait_val("#journal-grep input", "priority:err identifier:logger boot:-1 [5-6]")
 
-        b.select_PF4("#logs-predefined-filters", "Last 24 hours")
+        b.select_PF("#logs-predefined-filters", "Last 24 hours")
         b.wait_val("#journal-grep input", "priority:err identifier:logger since:-24hours [5-6]")
 
-        b.select_PF4("#logs-predefined-filters", "Last 7 days")
+        b.select_PF("#logs-predefined-filters", "Last 7 days")
         b.wait_val("#journal-grep input", "priority:err identifier:logger since:-7days [5-6]")
 
         # Check that 'until' qualifier keeps streaming until given time
         b.focus("#journal-grep input")
-        b.key_press("\b\b\b\b6-9] until:+15s")
+        b.key("Backspace", 4)
+        b.input_text("6-9] until:+15s")
         b.click("#journal-grep button[aria-label=Search]")
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 5')")
         b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 6')")
@@ -325,7 +314,52 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         time.sleep(5)
         b.wait_not_present("#journal-box .cockpit-logline .cockpit-log-message:contains('Message 8')")
 
+        # CVE-2026-4802
+        b.go("/system/logs#/?boot=0;touch${IFS}/tmp/pwned;&priority=err")
+        b.wait_in_text("#journal-box", "No logs found")
+        failed_to_parse = False
+        for log in self.browser.get_js_log():
+            if "Failed to parse boot descriptor" in log:
+                failed_to_parse = True
+
+        self.assertTrue(failed_to_parse)
+        m.execute("! test -f /tmp/pwned")
+
         self.allow_journal_messages(".*Data from the specified boot .* is not available: No such boot ID in journal.*")
+
+    @testlib.nondestructive
+    def testIdentifierReloading(self):
+        """
+        Test verifies https://github.com/cockpit-project/cockpit/issues/20123
+        Updating Identifiers when changing priorities
+        """
+        b = self.browser
+        m = self.machine
+        tag_error = "check-error-inside"
+        tag_info = "check-info-inside"
+        m.execute(f"logger -p user.err --tag {tag_error} {tag_error.upper()}")
+        m.execute(f"logger -p 5 --tag {tag_info} {tag_info.upper()}")
+        self.login_and_go("/system/logs")
+
+        b.go(f"#/?priority=err&since=@{self.test_start_time}")
+        b.wait_visible(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{tag_error.upper()}')")
+        b.wait_not_present(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{tag_info.upper()}')")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", tag_error)
+        b.wait_not_present(f"#journal-identifier-menu + ul button:contains('{tag_info}')")
+
+        b.select_PF("#journal-prio-menu", "Debug and above")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", "All")
+        b.wait_visible(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{tag_error.upper()}')")
+        b.wait_visible(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{tag_info.upper()}')")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", tag_error)
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", tag_info)
+
+        b.select_PF("#journal-prio-menu", "Error and above")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", "All")
+        b.wait_visible(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{tag_error.upper()}')")
+        b.wait_not_present(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{tag_info.upper()}')")
+        b.select_PF("#journal-identifier-menu .pf-v6-c-menu-toggle__button", tag_error)
+        b.wait_not_present(f"#journal-identifier-menu + ul button:contains('{tag_info}')")
 
     def testRebootAndTime(self):
         b = self.browser
@@ -361,7 +395,7 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         self.login_and_go("/system/logs")
 
         self.injectExtras()
-        b.inject_js("""
+        b.eval_js("""
             localTime = function(time) {
                 var month_names = [
                     'January',
@@ -392,8 +426,7 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         m.execute("systemctl stop systemd-journald.service")
 
         # Now reboot things
-        m.spawn("sync && sync && sync && sleep 0.1 && reboot", "reboot")
-        m.wait_reboot()
+        self.reboot()
         m.execute("timedatectl set-time '2037-01-01 00:05:00'")
         m.execute("logger -p user.err --tag check-journal AFTER BOOT")
 
@@ -445,15 +478,15 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
                         ])
 
         b.focus("#journal-grep input")
-        b.key_press("until:2037-01-01\\ 00:03")
+        b.input_text("until:2037-01-01\\ 00:03")
         b.click("#journal-grep button[aria-label=Search]")
         wait_log_lines([expected_date,
                         ["check-journal", "BEFORE BOOT", ""],
                         "Load earlier entries"
                         ])
 
-        b.click("#journal-identifier-menu .pf-c-select__toggle")
-        b.wait_visible("#journal-identifier-menu .pf-c-select__toggle + ul button:contains('check-journal')")
+        b.click("#journal-identifier-menu .pf-v6-c-menu-toggle__button")
+        b.wait_visible(".pf-v6-c-menu ul button:contains('check-journal')")
 
         # New messages are not streamed when 'until' is in the past
         m.execute("logger -p user.err --tag check-journal RIGHT NOW")
@@ -463,27 +496,32 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
                         "Load earlier entries"
                         ])
 
-    @nondestructive
+    @testlib.nondestructive
     def testBinary(self):
         b = self.browser
         m = self.machine
-
-        m.execute(r"printf 'MESSAGE=Hello \01 World\nPRIORITY=3\nFOO=bar\nBIN=a\01b\02c\03\n' | logger --journald")
-        self.login_and_go("/system/logs#/?tag=logger&since=@" + self.test_start_time)
-        b.click("#journal-box .cockpit-logline .cockpit-log-message:contains('[13 bytes of binary data]')")
-        b.wait_text(".pf-c-card__title", "[13 bytes of binary data]")
+        bin_data_long = {"MSG": (r"Hel\01" * 250) + "a", "BIN": (r"Hel\01" * 250) + "a"}
+        bin_data_short = {"MSG": "Hello \01 World", "BIN": "a\01b\02c\03"}
 
         def wait_field(name, value):
-            row_sel = "dt:contains('" + name + "')"
-            b.wait_visible(row_sel + "+ dd:contains('" + value + "')")
+            b.wait_text(f"#log-details dd[data-label='{name}']", value)
 
-        wait_field("FOO", "bar")
-        wait_field("BIN", "[6 bytes of binary data]")
+        def check_entry(msg, bin_msg):
+            b.click(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{msg}')")
+            b.wait_text(".pf-v6-c-card__title", msg)
+            wait_field("FOO", "bar")
+            wait_field("BIN", bin_msg)
+            b.click('.pf-v6-c-breadcrumb li:first-of-type')
+            b.wait_visible(f"#journal-box .cockpit-logline .cockpit-log-message:contains('{msg}')")
 
-        b.click('.pf-c-breadcrumb li:first')
-        b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('[13 bytes of binary data]')")
+        m.execute(fr"printf 'MESSAGE={bin_data_short['MSG']}\nPRIORITY=3\nFOO=bar\nBIN={bin_data_short['BIN']}\n' | logger --journald")
+        self.login_and_go("/system/logs#/?tag=logger&since=@" + self.test_start_time)
+        check_entry(bin_data_short["MSG"], "[binary data]")  # Test when binary msg is <= 1000 bytes
+        m.execute(fr"printf 'MESSAGE={bin_data_long['MSG']}\nPRIORITY=3\nFOO=bar\nBIN={bin_data_long['BIN']}\n' | logger --journald")
+        b.go("/system/logs#/?tag=logger&since=@" + self.test_start_time)
+        check_entry("[binary data]", "[binary data]")  # Test when binary msg is > 1000 bytes
 
-    @nondestructive
+    @testlib.nondestructive
     def testNoMessage(self):
         b = self.browser
         m = self.machine
@@ -491,9 +529,31 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
         m.execute(r"printf 'PRIORITY=3\nFOO=bar\n' | logger --journald")
         self.login_and_go("/system/logs#/?tag=logger&since=@" + self.test_start_time)
         b.click("#journal-box .cockpit-logline .cockpit-log-message:contains('[no data]')")
-        b.wait_text(".pf-c-card__title", "[no data]")
+        b.wait_text(".pf-v6-c-card__title", "[no data]")
 
-    @nondestructive
+    @testlib.nondestructive
+    def testEntryRoundTrip(self):
+        b = self.browser
+        m = self.machine
+
+        m.execute("logger -t logger -p err ROUNDTRIP")
+        self.login_and_go("/system/logs#/?tag=logger&since=@" + self.test_start_time)
+
+        def journalctl_count():
+            return int(m.execute("pgrep -c -x journalctl || true").strip() or 0)
+
+        # opening an entry and going back must not leave journal queries
+        # from the previous list behind (https://github.com/cockpit-project/cockpit/issues/23871)
+        for _ in range(3):
+            b.click("#journal-box .cockpit-logline .cockpit-log-message:contains('ROUNDTRIP')")
+            b.wait_in_text(".pf-v6-c-card__title", "ROUNDTRIP")
+            b.click('.pf-v6-c-breadcrumb li:first-of-type')
+            b.wait_visible("#journal-box .cockpit-logline .cockpit-log-message:contains('ROUNDTRIP')")
+
+        # only the list's own follow process stays around
+        testlib.wait(lambda: journalctl_count() == 1, msg="leftover journalctl processes", tries=10)
+
+    @testlib.nondestructive
     def testLogLevel(self):
 
         b = self.browser
@@ -505,219 +565,23 @@ ExecStart=/bin/sh -c 'sleep 5; for s in $(seq 10); do echo SLOW; sleep 0.1; done
 
         self.login_and_go("/system/logs#/?tag=check-journal&since=@" + self.test_start_time)
 
-        journal_line_selector = "#journal-box .cockpit-logline:has(span:contains({0}))"
+        journal_line_selector = "#journal-box .cockpit-logline:has(span:contains('{0}'))"
 
-        self.browser.select_PF4("#journal-prio-menu", "Only emergency")
+        b.select_PF("#journal-prio-menu", "Only emergency")
         b.wait_visible(journal_line_selector.format("EMERGENCY_MESSAGE"))
         b.wait_not_present(journal_line_selector.format("WARNING_MESSAGE"))
         b.wait_not_present(journal_line_selector.format("INFO_MESSAGE"))
 
-        self.browser.select_PF4("#journal-prio-menu", "Warning and above")
+        b.select_PF("#journal-prio-menu", "Warning and above")
         b.wait_visible(journal_line_selector.format("EMERGENCY_MESSAGE"))
         b.wait_visible(journal_line_selector.format("WARNING_MESSAGE"))
         b.wait_not_present(journal_line_selector.format("INFO_MESSAGE"))
 
-        self.browser.select_PF4("#journal-prio-menu", "Info and above")
+        b.select_PF("#journal-prio-menu", "Info and above")
         b.wait_visible(journal_line_selector.format("EMERGENCY_MESSAGE"))
         b.wait_visible(journal_line_selector.format("WARNING_MESSAGE"))
         b.wait_visible(journal_line_selector.format("INFO_MESSAGE"))
 
-    @skipImage("ABRT not available", "debian-stable", "debian-testing", "ubuntu-stable",
-               "ubuntu-2004", "fedora-coreos", "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "centos-8-stream",
-               "arch")
-    @nondestructive
-    def testAbrtSegv(self):
-        b = self.browser
-        m = self.machine
-
-        self.addCleanup(m.execute, "rm -rf /var/spool/abrt/*")
-        self.crash()
-
-        self.login_and_go("/system/logs#/?since=@" + self.test_start_time)
-
-        self.browser.select_PF4("#journal-prio-menu", "Critical and above")
-        b.wait_visible(sleep_crash_list_sel)
-
-        self.browser.select_PF4("#journal-prio-menu", "Alert and above")
-        b.wait_not_present(sleep_crash_list_sel)
-
-        self.browser.select_PF4("#journal-prio-menu", "Critical and above")
-        b.click(sleep_crash_list_sel)
-
-        def wait_field(name, value):
-            row_sel = "dt:contains('" + name + "')"
-            b.wait_visible(row_sel + "+ dd:contains('" + value + "')")
-
-        wait_field("SYSLOG_IDENTIFIER", "abrt-notification")
-
-        b.click("button:contains(Problem info)")
-        wait_field("reason", "killed by SIGSEGV")
-        b.click("button:contains(Problem details)")
-        b.click("#abrt-details .pf-c-accordion__toggle:contains('core_backtrace')")
-        b.wait_visible("#abrt-details .pf-c-accordion__expanded-content-body dt:contains('signal') + dd:contains('11')")
-
-    @skipImage("ABRT not available", "debian-stable", "debian-testing", "ubuntu-stable",
-               "ubuntu-2004", "fedora-coreos", "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "centos-8-stream",
-               "arch")
-    @nondestructive
-    def testAbrtDelete(self):
-        b = self.browser
-        m = self.machine
-
-        self.addCleanup(m.execute, "rm -rf /var/spool/abrt/*")
-
-        # A bit of a race might happen if you delete the journal entry whilst
-        # the reporting code is doing its thing.
-        self.allow_browser_errors("Failed to get workflows for problem /org/freedesktop/Problems2/Entry/.*:.*")
-        self.allow_browser_errors("Getting properties for problem /org/freedesktop/Problems2/Entry/.* failed:.*")
-
-        self.crash()
-
-        self.login_and_go("/system/logs#/?since=@" + self.test_start_time)
-        b.click(sleep_crash_list_sel)
-
-        b.wait_in_text("#entry-heading", "sleep")
-        b.wait_visible("h2:contains('Crash reporting')")
-        b.click("button.pf-m-danger:contains('Delete')")
-        b.wait_in_text('#journal-box', "(sleep) crashed in")
-        b.click(sleep_crash_list_sel)
-
-        b.wait_in_text("#entry-heading", "sleep")
-        # details view should hide log view
-        b.wait_not_present("h2:contains('Crash reporting')")
-        b.wait_visible(".pf-c-card__title:contains('(sleep) crashed in')")
-        b.wait_not_present("button.pf-m-danger:contains('Delete')")
-
-    @skipImage("ABRT not available", "debian-stable", "debian-testing", "ubuntu-stable",
-               "ubuntu-2004", "fedora-coreos", "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "centos-8-stream",
-               "arch")
-    @nondestructive
-    def testAbrtReport(self):
-        # The testing server is located at verify/files/mock-faf-server.py
-        # Adjust Handler.known for for the expected succession of known/unknown problems
-        b = self.browser
-        m = self.machine
-
-        self.addCleanup(m.execute, "rm -rf /var/spool/abrt/*")
-
-        # Restarting the reportd service will trigger some errors. Some depend
-        # on timing (interrupting the GetWorkflows call), so let’s ignore some
-        # variations of the same thing.
-        self.allow_journal_messages('.*Remote peer disconnected')
-        self.allow_browser_errors('.*Failed to get workflows for problem .*: disconnected')
-
-        self.addCleanup(m.execute, "pkill -f '[m]ock-.*-server' || true")
-        m.upload(["verify/files/mock-bugzilla-server.py"], "/tmp/")
-        m.spawn("setsid /tmp/mock-bugzilla-server.py", "mock-bugzilla.log")
-        self.restore_file("/etc/libreport/plugins/bugzilla.conf")
-        m.execute("echo 'BugzillaURL=http://localhost:8080' > /etc/libreport/plugins/bugzilla.conf")
-
-        # start mock FAF server
-        m.upload(["verify/files/mock-faf-server.py"], "/tmp/")
-        m.spawn("setsid /tmp/mock-faf-server.py", "mock-faf.log")
-        self.restore_file("/etc/libreport/plugins/ureport.conf")
-        m.execute("echo 'URL=http://localhost:12345' > /etc/libreport/plugins/ureport.conf")
-
-        m.upload(["verify/files/cockpit_event.conf"], "/etc/libreport/events.d/")
-        m.upload(["verify/files/workflow_Cockpit.xml"], "/usr/share/libreport/workflows/")
-        m.execute("systemctl try-restart reportd")
-
-        self.crash()
-
-        self.login_and_go("/system/logs#/?since=@" + self.test_start_time)
-        b.click(sleep_crash_list_sel)
-        b.click("#abrt-reporting .pf-l-split:first-child button:contains('Report')")
-        b.wait_visible("#abrt-reporting .pf-l-split:first-child a[href$='/reports/bthash/123deadbeef'")
-
-        # "Unreport" the problem to test reporting unknown problem
-        m.execute('find /var/spool/abrt -name "reported_to" -or -name "ureports_counter" | xargs rm')
-        # reporter-bugzilla will not be run without a duphash file present.
-        m.execute("find /var/spool/abrt -depth -maxdepth 1 | head -1 | xargs -I {} cp '{}/uuid' '{}/duphash'")
-        # The service also needs to be restarted, because the daemon maintains
-        # its own cache that interferes with resetting the state.
-        m.execute('systemctl restart reportd')
-
-        b.reload()
-        b.enter_page("/system/logs")
-
-        b.click("#abrt-reporting .pf-l-split:contains('Report to Cockpit') button:contains('Report')")
-
-        test_user = 'correcthorsebatterystaple'
-
-        for purpose in ['text', 'password']:
-            b.wait_visible(f".pf-c-modal-box__body input[type='{purpose}']")
-            b.set_val(".pf-c-modal-box__body input", test_user)
-            b.click(".pf-c-modal-box__footer button:contains('Send')")
-
-        b.wait_not_present(".pf-c-modal-box__body p:contains('Password')")
-        b.click(".pf-c-modal-box__footer button:contains('No')")
-        b.wait_visible("#abrt-reporting .pf-l-split:contains('Report to Cockpit') a[href='https://bugzilla.example.com/show_bug.cgi?id=123456']")
-
-    @skipImage("ABRT not available", "debian-stable", "debian-testing", "ubuntu-stable",
-               "ubuntu-2004", "fedora-coreos", "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "centos-8-stream",
-               "arch")
-    @nondestructive
-    def testAbrtReportCancel(self):
-        b = self.browser
-        m = self.machine
-
-        self.addCleanup(m.execute, "rm -rf /var/spool/abrt/*")
-
-        self.addCleanup(m.execute, "pkill -f '[m]ock-.*-server' || true")
-        m.upload(["verify/files/mock-bugzilla-server.py"], "/tmp/")
-        m.spawn("setsid /tmp/mock-bugzilla-server.py", "mock-bugzilla.log")
-        self.restore_file("/etc/libreport/plugins/bugzilla.conf")
-        m.execute("echo 'BugzillaURL=http://localhost:8080' > /etc/libreport/plugins/bugzilla.conf")
-
-        # start mock FAF server
-        m.upload(["verify/files/mock-faf-server.py"], "/tmp/")
-        m.spawn("setsid /tmp/mock-faf-server.py", "mock-faf.log")
-        self.restore_file("/etc/libreport/plugins/ureport.conf")
-        m.execute("echo 'URL=http://localhost:12345' > /etc/libreport/plugins/ureport.conf")
-
-        m.upload(["verify/files/cockpit_event.conf"], "/etc/libreport/events.d/")
-        m.upload(["verify/files/workflow_Cockpit.xml"], "/usr/share/libreport/workflows/")
-        m.execute("systemctl try-restart reportd")
-
-        self.crash()
-
-        self.login_and_go("/system/logs#/?since=@" + self.test_start_time)
-
-        b.click(sleep_crash_list_sel)
-        b.click("#abrt-reporting .pf-l-split:contains('Report to Cockpit') button:contains('Report')")
-        b.wait_visible("#abrt-reporting .pf-l-split:contains('Report to Cockpit') .pf-l-split__item:contains('Cancel me')")
-        b.click("#abrt-reporting .pf-l-split:contains('Report to Cockpit') button:contains('Cancel')")
-        b.wait_visible("#abrt-reporting .pf-l-split:contains('Report to Cockpit') .pf-l-split__item:contains('Reporting was canceled')")
-
-    @skipImage("ABRT not available", "debian-stable", "debian-testing", "ubuntu-stable",
-               "ubuntu-2004", "fedora-coreos", "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "centos-8-stream",
-               "arch")
-    @nondestructive
-    def testAbrtReportNoReportd(self):
-        b = self.browser
-        m = self.machine
-
-        self.allow_browser_errors("Channel for reportd D-Bus client closed: .*")
-
-        self.addCleanup(m.execute, "rm -rf /var/spool/abrt/*")
-
-        # start mock FAF server
-        self.addCleanup(m.execute, "pkill -f '[m]ock-.*-server' || true")
-        m.upload(["verify/files/mock-faf-server.py"], "/tmp/")
-        m.execute("setsid /tmp/mock-faf-server.py >/tmp/mock-faf.log 2>&1 &")
-        self.restore_file("/etc/libreport/plugins/ureport.conf")
-        m.execute("echo 'URL=http://localhost:12345' > /etc/libreport/plugins/ureport.conf")
-
-        m.execute("systemctl mask --now reportd")
-        self.addCleanup(m.execute, "systemctl unmask --now reportd")
-
-        self.crash()
-
-        self.login_and_go("/system/logs#/?since=@" + self.test_start_time)
-        b.click(sleep_crash_list_sel)
-        b.click("#abrt-reporting .pf-l-split:first-child button:contains('Report')")
-        b.wait_visible("#abrt-reporting .pf-l-split:first-child a[href$='/reports/bthash/123deadbeef'")
-
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

@@ -1,39 +1,18 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 @use "page";
 
 .ct-check-circle {
-    color: var(--pf-global--success-color--100);
+  color: var(--pf-t--global--icon--color--status--success--default);
 }
 
 .ct-info-circle {
-    color: var(--pf-global--info-color--100);
+  color: var(--pf-t--global--icon--color--status--info--default);
 }
 
 .ct-exclamation-triangle {
-    color: var(--pf-global--warning-color--100);
+  color: var(--pf-t--global--icon--color--status--warning--default);
 }
 
 .ct-exclamation-circle {
-    color: var(--pf-global--danger-color--100);
-}
-
-.nav-tabs-pf > li:first-child > a {
-    padding-left: 20px;
-}
-
-.nav li a {
-    font-size: 13px;
-}
-
-/* Extra content header */
-
-a.disabled {
-    text-decoration: none;
-    pointer-events: none;
-    cursor: default;
-    color: var(--ct-color-text);
-}
-
-.popover {
-    max-width: none;
-    white-space: nowrap;
+  color: var(--pf-t--global--icon--color--status--danger--default);
 }

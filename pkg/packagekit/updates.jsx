@@ -1,39 +1,34 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2017 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
-import '../lib/patternfly/patternfly-4-cockpit.scss';
+import '../lib/patternfly/patternfly-6-cockpit.scss';
 import 'polyfills'; // once per application
+import 'cockpit-dark-theme'; // once per page
 
 import cockpit from "cockpit";
 import React from "react";
-import ReactDOM from 'react-dom';
+import { createRoot } from 'react-dom/client';
 
-import {
-    Alert, Badge, Button, Gallery, Modal, Progress, Popover, Tooltip,
-    Card, CardTitle, CardActions, CardHeader, CardBody,
-    DescriptionList, DescriptionListTerm, DescriptionListGroup, DescriptionListDescription,
-    ExpandableSection,
-    Flex, FlexItem,
-    Spinner,
-    Stack, StackItem,
-    Page, PageSection, PageSectionVariants,
-    Text, TextContent, TextListItem, TextList, TextVariants,
-} from '@patternfly/react-core';
+import { Badge } from "@patternfly/react-core/dist/esm/components/Badge/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { CodeBlock, CodeBlockCode } from "@patternfly/react-core/dist/esm/components/CodeBlock/index.js";
+import { Gallery } from "@patternfly/react-core/dist/esm/layouts/Gallery/index.js";
+import { Popover } from "@patternfly/react-core/dist/esm/components/Popover/index.js";
+import { Tooltip } from "@patternfly/react-core/dist/esm/components/Tooltip/index.js";
+import { Card, CardBody, CardHeader, CardTitle } from '@patternfly/react-core/dist/esm/components/Card/index.js';
+import { DescriptionList, DescriptionListDescription, DescriptionListGroup, DescriptionListTerm } from "@patternfly/react-core/dist/esm/components/DescriptionList/index.js";
+import { ExpandableSection } from "@patternfly/react-core/dist/esm/components/ExpandableSection/index.js";
+import { Flex, FlexItem } from "@patternfly/react-core/dist/esm/layouts/Flex/index.js";
+import { Grid, GridItem } from "@patternfly/react-core/dist/esm/layouts/Grid/index.js";
+import { LabelGroup } from "@patternfly/react-core/dist/esm/components/Label/index.js";
+import { Page, PageSection, } from "@patternfly/react-core/dist/esm/components/Page/index.js";
+import { Progress, ProgressSize } from "@patternfly/react-core/dist/esm/components/Progress/index.js";
+import { Spinner } from "@patternfly/react-core/dist/esm/components/Spinner/index.js";
+import { Stack, StackItem } from "@patternfly/react-core/dist/esm/layouts/Stack/index.js";
+import { Switch } from "@patternfly/react-core/dist/esm/components/Switch/index.js";
+import { Content, ContentVariants } from "@patternfly/react-core/dist/esm/components/Content/index.js";
+
 import {
     BugIcon,
     CheckIcon,
@@ -45,32 +40,64 @@ import {
     ProcessAutomationIcon,
     SecurityIcon,
 } from "@patternfly/react-icons";
-import { cellWidth, TableText } from "@patternfly/react-table";
-import { Remarkable } from "remarkable";
+import { TableText } from "@patternfly/react-table";
+import Markdown, { RuleType } from "markdown-to-jsx";
 
 import { AutoUpdates, getBackend } from "./autoupdates.jsx";
-import { KpatchSettings, KpatchStatus } from "./kpatch.jsx";
-import { History, PackageList } from "./history.jsx";
+import { KpatchSettings, KpatchStatus } from "./kpatch";
+import { History, PackageList } from "./history";
+import { RestartServicesDialog } from './restartservices-dialog';
+import { TwoColumnContent, TwoColumnTitle } from "./two-column";
 import { page_status } from "notifications";
 import { EmptyStatePanel } from "cockpit-components-empty-state.jsx";
 import { ListingTable } from 'cockpit-components-table.jsx';
-import { ModalError } from 'cockpit-components-inline-notification.jsx';
 import { ShutdownModal } from 'cockpit-components-shutdown.jsx';
+import { WithDialogs } from "dialogs.jsx";
 
 import { superuser } from 'superuser';
-import * as PK from "packagekit.js";
-import * as timeformat from "timeformat.js";
-
 import * as python from "python.js";
-import callTracerScript from 'raw-loader!./callTracer.py';
+import * as timeformat from "timeformat";
+
+import { debug, watchRedHatSubscription } from './utils';
+import { read_os_release } from "os-release.js";
+import callTracerScript from './callTracer.py';
+
+import "./updates.scss";
+import { Checkbox } from '@patternfly/react-core/dist/esm/components/Checkbox/index.js';
+import { Truncate } from '@patternfly/react-core/dist/esm/components/Truncate/index.js';
+import { Severity, TransactionExitStatus, UpdateProgressType, UpdateError, PackageManagerName } from '_internal/packagemanager-abstract';
+import { getPackageManager, is_dnf5daemon_os } from 'packagemanager';
+import { Icon } from '@patternfly/react-core/dist/esm/components/Icon/index.js';
 
 const _ = cockpit.gettext;
 
 // "available" heading is built dynamically
 const STATE_HEADINGS = {};
-const PK_STATUS_STRINGS = {};
-const PK_STATUS_LOG_STRINGS = {};
-const packageSummaries = {};
+const STATUS_STRINGS = {};
+const STATUS_LOG_STRINGS = {};
+
+const UPDATES = {
+    ALL: 0,
+    SECURITY: 1,
+    KPATCHES: 2,
+    SELECTED: 3,
+};
+
+/**
+ * PackageKit doesn't provide a way to determine what backends support
+ * partial updates, so we need to manually add the ones we know has partial
+ * package support
+ */
+const SUPPORTED_PARTIAL_UPDATE_BACKEND = [
+    "apt",
+    "dnf",
+    "dnf5",
+    "zypp",
+];
+
+export function is_partial_updates_supported(backend) {
+    return SUPPORTED_PARTIAL_UPDATE_BACKEND.includes(backend);
+}
 
 function init() {
     STATE_HEADINGS.loading = _("Loading available updates, please wait...");
@@ -81,36 +108,196 @@ function init() {
     STATE_HEADINGS.updateError = _("Applying updates failed");
     STATE_HEADINGS.loadError = _("Loading available updates failed");
 
-    PK_STATUS_STRINGS[PK.Enum.STATUS_DOWNLOAD] = _("Downloading");
-    PK_STATUS_STRINGS[PK.Enum.STATUS_INSTALL] = _("Installing");
-    PK_STATUS_STRINGS[PK.Enum.STATUS_UPDATE] = _("Updating");
-    PK_STATUS_STRINGS[PK.Enum.STATUS_CLEANUP] = _("Setting up");
-    PK_STATUS_STRINGS[PK.Enum.STATUS_SIGCHECK] = _("Verifying");
+    STATUS_STRINGS[UpdateProgressType.DOWNLOADING] = _("Downloading");
+    STATUS_STRINGS[UpdateProgressType.INSTALLING] = _("Installing");
+    STATUS_STRINGS[UpdateProgressType.UPDATING] = _("Updating");
+    STATUS_STRINGS[UpdateProgressType.CLEANUP] = _("Setting up");
+    STATUS_STRINGS[UpdateProgressType.SIGCHECK] = _("Verifying");
 
-    PK_STATUS_LOG_STRINGS[PK.Enum.STATUS_DOWNLOAD] = _("Downloaded");
-    PK_STATUS_LOG_STRINGS[PK.Enum.STATUS_INSTALL] = _("Installed");
-    PK_STATUS_LOG_STRINGS[PK.Enum.STATUS_UPDATE] = _("Updated");
-    PK_STATUS_LOG_STRINGS[PK.Enum.STATUS_CLEANUP] = _("Set up");
-    PK_STATUS_LOG_STRINGS[PK.Enum.STATUS_SIGCHECK] = _("Verified");
+    STATUS_LOG_STRINGS[UpdateProgressType.DOWNLOADING] = _("Downloaded");
+    STATUS_LOG_STRINGS[UpdateProgressType.INSTALLING] = _("Installed");
+    STATUS_LOG_STRINGS[UpdateProgressType.UPDATING] = _("Updated");
+    STATUS_LOG_STRINGS[UpdateProgressType.CLEANUP] = _("Set up");
+    STATUS_LOG_STRINGS[UpdateProgressType.SIGCHECK] = _("Verified");
 }
 
-// parse CVEs from an arbitrary text (changelog) and return URL array
-function parseCVEs(text) {
-    if (!text)
-        return [];
+/** @import { UpdateDetail } from "_internal/packagemanager-abstract" */
 
-    const cves = text.match(/CVE-\d{4}-\d+/g);
-    if (!cves)
-        return [];
-    return cves.map(n => "https://cve.mitre.org/cgi-bin/cvename.cgi?name=" + n);
+/**
+ * @typedef SelectedState
+ * @type {object}
+ * @property {Object.<string, UpdateDetail | null | undefined>} selected - (Un)selected updates.
+ */
+
+/**
+ * @typedef SelectedAction
+ * @type {object}
+ * @property {"ADD" | "REMOVE" | "RESET"} type - Type of reducer action
+ * @property {UpdateDetail[]=} updates - Added/removed items, only used by "ADD" and "REMOVE"
+ */
+
+const SelectedContext = React.createContext({ selected: {} });
+
+/**
+ * Selected store for conveniently updating the state of selected items.
+ * Updating all items naively causes performance issues if there are hundreds of updates
+ */
+const SelectedStore = props => {
+    /**
+     * @argument {SelectedState} state
+     * @argument {SelectedAction} action
+     */
+    const reducer = (state, action) => {
+        switch (action.type) {
+        case "ADD":
+            if (action.updates) {
+                for (const update of action.updates) {
+                    state.selected[update.id] = update;
+                }
+            }
+            break;
+        case "REMOVE":
+            if (action.updates) {
+                for (const update of action.updates) {
+                    delete state.selected[update.id];
+                }
+            }
+            break;
+        case "RESET":
+            state.selected = {};
+            break;
+        default:
+            break;
+        }
+
+        return { ...state };
+    };
+
+    const [state, dispatch] = React.useReducer(reducer, { selected: {} });
+
+    return <SelectedContext.Provider value={{ state, dispatch }} {...props} />;
+};
+
+/**
+ * @returns {{state: SelectedState, dispatch: (arg: SelectedAction) => void}}
+ */
+export const useSelected = () => React.useContext(SelectedContext);
+
+/**
+ * @param {{
+ *      onClick: (state: SelectedState) => void
+ *      securityOnly: boolean
+ *      num_updates: number
+ * }} props;
+ */
+const SelectedButton = (props) => {
+    const { state, dispatch } = useSelected();
+    const {
+        onClick,
+        securityOnly,
+        num_updates,
+    } = props;
+    const buttonId = securityOnly ? "install-security" : "install-all";
+
+    const buttonText = () => {
+        const selectedCount = Object.keys(state.selected).length;
+        if (selectedCount === 0 || selectedCount === num_updates) {
+            if (securityOnly) {
+                return _("Install security updates");
+            } else {
+                return _("Install all updates");
+            }
+        } else {
+            return `${_("Install selected updates")} (${selectedCount})`;
+        }
+    };
+
+    return (
+        <Button id={buttonId} ouiaId={buttonId} variant="primary" onClick={ () => { onClick(state); dispatch({ type: "RESET" }) } }>
+            {buttonText()}
+        </Button>
+    );
+};
+
+/**
+ * @param {{
+ *      info: UpdateDetail,
+ *      updates: UpdateDetail[],
+ * }} props;
+ */
+const SelectedSwitch = (props) => {
+    const { state, dispatch } = useSelected();
+    const checkboxId = () => `selectable-${props.info.id.replaceAll(';', '-')}`;
+
+    const dispatchChecked = checked => {
+        if (checked) {
+            dispatch({ type: "ADD", updates: props.updates });
+        } else {
+            dispatch({ type: "REMOVE", updates: props.updates });
+        }
+    };
+
+    const isChecked = () => {
+        return !!state.selected[props.info.id];
+    };
+
+    return (
+        <Checkbox
+            id={checkboxId()}
+            ouiaId={checkboxId()}
+            aria-label="select-update-checkbox"
+            isChecked={isChecked()}
+            onChange={(_event, checked) => dispatchChecked(checked)} />
+    );
+};
+
+/**
+ * @param {{
+*      updates: UpdateDetail[],
+* }} props;
+*/
+const WebConsoleRestartWarn = (props) => {
+    const { state } = useSelected();
+
+    if (calculateSelected(props.updates, state).findIndex((value) => value.id.includes("cockpit-ws")) === -1)
+        return null;
+
+    return (
+        <Flex flex={{ default: 'inlineFlex' }} className="cockpit-update-warning">
+            <FlexItem>
+                <ExclamationTriangleIcon className="ct-icon-exclamation-triangle cockpit-update-warning-icon" />
+                <strong className="cockpit-update-warning-text">
+                    <span className="pf-v6-screen-reader">{_("Danger alert:")}</span>
+                    {_("Web Console will restart")}
+                </strong>
+            </FlexItem>
+            <FlexItem>
+                <Popover aria-label="More information popover"
+                         bodyContent={_("When the Web Console is restarted, you will no longer see progress information. However, the update process will continue in the background. Reconnect to continue watching the update process.")}>
+                    <Button variant="link" isInline>{_("More info...")}</Button>
+                </Popover>
+            </FlexItem>
+        </Flex>
+    );
+};
+
+/**
+ * @param {UpdateDetail[]} allUpdates
+ * @param {SelectedState} state
+ * @returns {UpdateDetail[]}
+ */
+function calculateSelected(allUpdates, state) {
+    const selected = Object.values(state.selected).filter(update => !!update);
+
+    if (selected.length === 0) {
+        return allUpdates;
+    } else {
+        return selected;
+    }
 }
 
 function deduplicate(list) {
-    const d = { };
-    list.forEach(i => { if (i) d[i] = true; });
-    const result = Object.keys(d);
-    result.sort();
-    return result;
+    return [...new Set(list)].sort();
 }
 
 // Insert comma strings in between elements of the list. Unlike list.join(",")
@@ -136,39 +323,100 @@ function cleanupChangelogLine(text) {
     return text.trim();
 }
 
+function isRedHatBasedDistribution() {
+    const os_release = cockpit.info?.os_release;
+    if (!os_release)
+        return false;
+
+    const ids = [os_release.ID, ...(os_release.ID_LIKE || "").split(" ")].filter(Boolean);
+    return ids.some(id => ["rhel", "fedora", "centos"].includes(id));
+}
+
+function renderChangelogWithIssueLinks(text) {
+    if (!text)
+        return text;
+
+    const issuePattern = /\brhbz#(\d+)(?!\w)|\bRHEL-(\d+)(?![-\w])/g;
+    const result = [];
+    let lastIndex = 0;
+    let match;
+    const redHatBased = isRedHatBasedDistribution();
+
+    while ((match = issuePattern.exec(text)) !== null) {
+        if (match.index > lastIndex)
+            result.push(text.slice(lastIndex, match.index));
+
+        const [, bugzillaId, rhelId] = match;
+        let href = null;
+        let key = null;
+
+        if (bugzillaId) {
+            href = `https://bugzilla.redhat.com/show_bug.cgi?id=${bugzillaId}`;
+            key = `rhbz-${bugzillaId}-${match.index}`;
+        } else if (rhelId && redHatBased) {
+            href = `https://redhat.atlassian.net/browse/RHEL-${rhelId}`;
+            key = `RHEL-${rhelId}-${match.index}`;
+        } else {
+            result.push(match[0]);
+            lastIndex = issuePattern.lastIndex;
+            continue;
+        }
+
+        result.push(
+            <a key={key} href={href} rel="noopener noreferrer" target="_blank">
+                {match[0]}
+            </a>
+        );
+        lastIndex = issuePattern.lastIndex;
+    }
+
+    if (lastIndex === 0)
+        return text;
+
+    if (lastIndex < text.length)
+        result.push(text.slice(lastIndex));
+
+    return result;
+}
+
 // Replace cockpit-wsinstance-https@[long_id] with a shorter string
 function shortenCockpitWsInstance(list) {
-    list = [...list];
-
-    list.forEach((item, idx) => {
-        if (item.startsWith("cockpit-wsinstance-https"))
-            list[idx] = "cockpit-wsinstance-https@.";
-    });
-
-    return list;
+    return list.map(item => item.startsWith('cockpit-wsinstance-https') ? 'cockpit-wsinstance-https@.' : item);
 }
 
 function count_security_updates(updates) {
     let num_security = 0;
-    for (const u in updates)
-        if (updates[u].severity === PK.Enum.INFO_SECURITY)
+    for (const u of updates)
+        if (u.severity === Severity.CRITICAL)
             ++num_security;
     return num_security;
 }
 
+function isKpatchPackage(name) {
+    return name.startsWith("kpatch-patch");
+}
+
+function count_kpatch_updates(updates) {
+    let num_kpatches = 0;
+    for (const u of updates)
+        if (isKpatchPackage(u.name))
+            ++num_kpatches;
+    return num_kpatches;
+}
+
 function find_highest_severity(updates) {
-    let max = PK.Enum.INFO_LOW;
-    for (const u in updates)
-        if (updates[u].severity > max)
-            max = updates[u].severity;
+    let max = Severity.LOW;
+    for (const u of updates)
+        if (u.severity > max)
+            max = u.severity;
     return max;
 }
 
 /**
  * Get appropriate icon for an update severity
  *
- * info: An Enum.INFO_* level
- * secSeverity: If given, further classification of the severity of Enum.INFO_SECURITY from the vendor_urls;
+ * info: An Severity level
+ * secSeverity: If given, further classification of the severity of Severity.CRITICAL from the vendor_urls;
  *              e. g. "critical", see https://access.redhat.com/security/updates/classification
  * Returns: Icon JSX object
  *
@@ -177,25 +425,25 @@ function getSeverityIcon(info, secSeverity) {
     let classes = "severity-icon";
     if (secSeverity)
         classes += " severity-" + secSeverity;
-    if (info == PK.Enum.INFO_SECURITY)
-        return <SecurityIcon aria-label={ secSeverity || _("security") } className={classes} />;
-    else if (info >= PK.Enum.INFO_NORMAL)
-        return <BugIcon className={classes} aria-label={ _("bug fix") } />;
+    if (info === Severity.CRITICAL)
+        return <Icon isInline status="danger"><SecurityIcon aria-label={secSeverity || _("security")} className={classes} /></Icon>;
+    else if (info >= Severity.IMPORTANT)
+        return <Icon isInline className='pf-m-important'><BugIcon className={classes} aria-label={_("bug fix")} /></Icon>;
     else
-        return <EnhancementIcon className={classes} aria-label={ _("enhancement") } />;
+        return <Icon isInline status="custom"><EnhancementIcon className={classes} aria-label={_("enhancement")} /></Icon>;
 }
 
 function getPageStatusSeverityIcon(severity) {
-    if (severity == PK.Enum.INFO_SECURITY)
+    if (severity === Severity.CRITICAL)
         return "security";
-    else if (severity >= PK.Enum.INFO_NORMAL)
+    else if (severity >= Severity.IMPORTANT)
         return "bug";
     else
         return "enhancement";
 }
 
 function getSeverityURL(urls) {
-    if (!urls)
+    if (urls.length === 0)
         return null;
 
     // in ascending severity
@@ -204,7 +452,7 @@ function getSeverityURL(urls) {
     let highestURL = null;
 
     // search URLs for highest valid severity; by all means we expect an update to have at most one, but for paranoia..
-    urls.map(value => {
+    urls.forEach(value => {
         if (value.startsWith("https://access.redhat.com/security/updates/classification/#")) {
             const i = knownLevels.indexOf(value.slice(value.indexOf("#") + 1));
             if (i > highestIndex) {
@@ -216,12 +464,61 @@ function getSeverityURL(urls) {
     return highestURL;
 }
 
-function updateItem(info, pkgNames, key) {
-    const remarkable = new Remarkable();
+function isSafeUrl(href) {
+    try {
+        const url = new URL(href);
+        return ["https:", "http:"].includes(url.protocol);
+    } catch {
+        return false;
+    }
+}
+
+// Link issue references in Markdown text, except for text that is already part of a link.
+// markdown-to-jsx renders a node's children inside its next() call, so track link nesting
+// here; state.inAnchor is only set while parsing, not while rendering.
+let markdownLinkDepth = 0;
+
+function renderMarkdownWithIssueLinks(next, node, _renderChildren, state) {
+    if (node.type === RuleType.link || (node.type === RuleType.htmlBlock && node.tag === "a")) {
+        markdownLinkDepth++;
+        try {
+            return next();
+        } finally {
+            markdownLinkDepth--;
+        }
+    }
+
+    if (node.type === RuleType.text && markdownLinkDepth === 0) {
+        const linked = renderChangelogWithIssueLinks(node.text);
+        if (linked !== node.text)
+            return <React.Fragment key={state.key}>{linked}</React.Fragment>;
+    }
+
+    return next();
+}
+
+const markdownOptions = {
+    overrides: {
+        a: {
+            props: {
+                rel: "noopener noreferrer",
+                target: "_blank",
+            },
+        },
+    },
+    forceInline: true,
+    renderRule: renderMarkdownWithIssueLinks,
+};
+
+function updateItem(info, pkgNames, key, partialUpdates) {
+    const bug_urls = (info.bug_urls || []).filter(isSafeUrl);
+    const cve_urls = (info.cve_urls || []).filter(isSafeUrl);
+    const vendor_urls = (info.vendor_urls || []).filter(isSafeUrl);
+
     let bugs = null;
-    if (info.bug_urls && info.bug_urls.length) {
+    if (bug_urls.length > 0) {
         // we assume a bug URL ends with a number; if not, show the complete URL
-        bugs = insertCommas(info.bug_urls.map(url => (
+        bugs = insertCommas(bug_urls.map(url => (
             <a key={url} rel="noopener noreferrer" target="_blank" href={url}>
                 {url.match(/[0-9]+$/) || url}
             </a>)
@@ -229,8 +526,8 @@ function updateItem(info, pkgNames, key) {
     }
 
     let cves = null;
-    if (info.cve_urls && info.cve_urls.length) {
-        cves = insertCommas(info.cve_urls.map(url => (
+    if (cve_urls.length > 0) {
+        cves = insertCommas(cve_urls.map(url => (
             <a key={url} href={url} rel="noopener noreferrer" target="_blank">
                 {url.match(/[^/=]+$/)}
             </a>)
@@ -238,8 +535,8 @@ function updateItem(info, pkgNames, key) {
     }
 
     let errata = null;
-    if (info.vendor_urls) {
-        errata = insertCommas(info.vendor_urls.filter(url => url.indexOf("/errata/") > 0).map(url => (
+    if (vendor_urls.length > 0) {
+        errata = insertCommas(vendor_urls.filter(url => url.indexOf("/errata/") > 0).map(url => (
             <a key={url} href={url} rel="noopener noreferrer" target="_blank">
                 {url.match(/[^/=]+$/)}
             </a>)
@@ -248,32 +545,35 @@ function updateItem(info, pkgNames, key) {
             errata = null; // simpler testing below
     }
 
-    let secSeverityURL = getSeverityURL(info.vendor_urls);
+    let secSeverityURL = getSeverityURL(vendor_urls);
     const secSeverity = secSeverityURL ? secSeverityURL.slice(secSeverityURL.indexOf("#") + 1) : null;
     const icon = getSeverityIcon(info.severity, secSeverity);
     let type;
-    if (info.severity === PK.Enum.INFO_SECURITY) {
+    if (info.severity === Severity.CRITICAL) {
         if (secSeverityURL)
             secSeverityURL = <a rel="noopener noreferrer" target="_blank" href={secSeverityURL}>{secSeverity}</a>;
         type = (
-            <>
-                <Tooltip id="tip-severity" content={ secSeverity || _("security") }>
+            <Tooltip id="tip-severity" content={ secSeverity || _("security") }>
+                <span>
                     {icon}
-                    { (info.cve_urls && info.cve_urls.length > 0) ? info.cve_urls.length : "" }
-                </Tooltip>
-            </>);
+                    { cve_urls.length > 0 && cve_urls.length}
+                </span>
+            </Tooltip>
+        );
     } else {
-        const tip = (info.severity >= PK.Enum.INFO_NORMAL) ? _("bug fix") : _("enhancement");
+        const tip = (info.severity >= Severity.IMPORTANT) ? _("bug fix") : _("enhancement");
         type = (
             <Tooltip id="tip-severity" content={tip}>
-                {icon}
-                { bugs ? info.bug_urls.length : "" }
+                <span>
+                    {icon}
+                    { bug_urls.length > 0 && bug_urls.length }
+                </span>
             </Tooltip>
         );
     }
 
     const pkgList = pkgNames.map((n, index) => (
-        <Tooltip key={n.name + n.arch} id="tip-summary" content={packageSummaries[n.name] + " (" + n.arch + ")"}>
+        <Tooltip key={n.name + n.arch} id="tip-summary" content={n.summary + " (" + n.arch + ")"}>
             <span>{n.name + (index !== (pkgNames.length - 1) ? ", " : "")}</span>
         </Tooltip>)
     );
@@ -283,8 +583,12 @@ function updateItem(info, pkgNames, key) {
     if (pkgList.length > 4)
         pkgsTruncated.push(<span key="more">…</span>);
 
-    if (pkgNames.some(p => p.name.startsWith("kpatch-patch")))
-        pkgsTruncated.push(<>{" "}<Badge>{_("patches")}</Badge></>);
+    if (pkgNames.some(pkg => isKpatchPackage(pkg.name)))
+        pkgsTruncated.push(
+            <LabelGroup key={`${key}-kpatches-labelgroup`} className="kpatches-labelgroup">
+                {" "}<Badge color="blue">{_("patches")}</Badge>
+            </LabelGroup>
+        );
 
     let descriptionFirstLine = (info.description || "").trim();
     if (descriptionFirstLine.indexOf("\n") >= 0)
@@ -292,42 +596,59 @@ function updateItem(info, pkgNames, key) {
     descriptionFirstLine = cleanupChangelogLine(descriptionFirstLine);
     let description;
     if (info.markdown) {
-        descriptionFirstLine = <span dangerouslySetInnerHTML={{ __html: remarkable.render(descriptionFirstLine) }} />;
-        description = <div dangerouslySetInnerHTML={{ __html: remarkable.render(info.description) }} />;
+        descriptionFirstLine = <Markdown options={markdownOptions}>{descriptionFirstLine}</Markdown>;
+        description = <Markdown options={{ ...markdownOptions, forceInline: false }}>{info.description}</Markdown>;
     } else {
-        description = <div className="changelog">{info.description}</div>;
+        descriptionFirstLine = renderChangelogWithIssueLinks(descriptionFirstLine);
+        description = <div className="changelog">{renderChangelogWithIssueLinks(info.description)}</div>;
     }
 
     const expandedContent = (
-        <>
+        <Flex justifyContent={{ default: 'justifyContentSpaceBetween' }}>
             <DescriptionList>
                 <DescriptionListGroup>
                     <DescriptionListTerm>{_("Packages")}</DescriptionListTerm>
                     <DescriptionListDescription>{pkgs}</DescriptionListDescription>
                 </DescriptionListGroup>
-                { cves ? <DescriptionListGroup>
-                    <DescriptionListTerm>{_("CVE")}</DescriptionListTerm>
-                    <DescriptionListDescription>{cves}</DescriptionListDescription>
-                </DescriptionListGroup> : null }
-                { secSeverityURL ? <DescriptionListGroup>
-                    <DescriptionListTerm>{_("Severity")}</DescriptionListTerm>
-                    <DescriptionListDescription className="severity">{secSeverityURL}</DescriptionListDescription>
-                </DescriptionListGroup> : null }
-                { errata ? <DescriptionListGroup>
-                    <DescriptionListTerm>{_("Errata")}</DescriptionListTerm>
-                    <DescriptionListDescription>{errata}</DescriptionListDescription>
-                </DescriptionListGroup> : null }
-                { bugs ? <DescriptionListGroup>
-                    <DescriptionListTerm>{_("Bugs")}</DescriptionListTerm>
-                    <DescriptionListDescription>{bugs}</DescriptionListDescription>
-                </DescriptionListGroup> : null }
+                { cves
+                    ? <DescriptionListGroup>
+                        <DescriptionListTerm>{_("CVE")}</DescriptionListTerm>
+                        <DescriptionListDescription>{cves}</DescriptionListDescription>
+                    </DescriptionListGroup>
+                    : null }
+                { secSeverityURL
+                    ? <DescriptionListGroup>
+                        <DescriptionListTerm>{_("Severity")}</DescriptionListTerm>
+                        <DescriptionListDescription className="severity">{secSeverityURL}</DescriptionListDescription>
+                    </DescriptionListGroup>
+                    : null }
+                { errata
+                    ? <DescriptionListGroup>
+                        <DescriptionListTerm>{_("Errata")}</DescriptionListTerm>
+                        <DescriptionListDescription>{errata}</DescriptionListDescription>
+                    </DescriptionListGroup>
+                    : null }
+                { bugs
+                    ? <DescriptionListGroup>
+                        <DescriptionListTerm>{_("Bugs")}</DescriptionListTerm>
+                        <DescriptionListDescription>{bugs}</DescriptionListDescription>
+                    </DescriptionListGroup>
+                    : null }
             </DescriptionList>
-            {description}
-        </>
+            <Content>{description}</Content>
+        </Flex>
     );
+
+    let selectColumn = [];
+    if (partialUpdates) {
+        selectColumn = [
+            { title: <SelectedSwitch info={info} updates={ pkgNames } />, props: { className: "select-update" } },
+        ];
+    }
 
     return {
         columns: [
+            ...selectColumn,
             { title: pkgsTruncated },
             { title: <TableText wrapModifier="truncate">{info.version}</TableText>, props: { className: "version" } },
             { title: <TableText wrapModifier="nowrap">{type}</TableText>, props: { className: "type" } },
@@ -335,239 +656,142 @@ function updateItem(info, pkgNames, key) {
         ],
         props: {
             key,
-            className: info.severity === PK.Enum.INFO_SECURITY ? ["error"] : [],
+            className: info.severity === Severity.CRITICAL ? ["error"] : [],
         },
         hasPadding: true,
         expandedContent,
     };
 }
 
-const UpdatesList = ({ updates }) => {
-    const update_ids = [];
+const UpdatesList = ({ updates, partialUpdates }) => {
+    const combined_updates = [];
 
     // PackageKit doesn"t expose source package names, so group packages with the same version and changelog
     // create a reverse version+changes → [id] map on iteration
     const sameUpdate = {};
     const packageNames = {};
-    Object.keys(updates).forEach(id => {
-        const u = updates[id];
+    for (const u of updates) {
         // did we already see the same version and description? then merge
         const hash = u.version + u.description;
         const seenId = sameUpdate[hash];
         if (seenId) {
-            packageNames[seenId].push({ name: u.name, arch: u.arch });
+            packageNames[seenId].push(u);
         } else {
             // this is a new update
-            sameUpdate[hash] = id;
-            packageNames[id] = [{ name: u.name, arch: u.arch }];
-            update_ids.push(id);
+            sameUpdate[hash] = u.id;
+            packageNames[u.id] = [u];
+            combined_updates.push(u);
         }
-    });
+    }
 
     // sort security first
-    update_ids.sort((a, b) => {
-        if (updates[a].severity === PK.Enum.INFO_SECURITY && updates[b].severity !== PK.Enum.INFO_SECURITY)
+    combined_updates.sort((a, b) => {
+        if (a.severity === Severity.CRITICAL && b.severity !== Severity.CRITICAL)
             return -1;
-        if (updates[a].severity !== PK.Enum.INFO_SECURITY && updates[b].severity === PK.Enum.INFO_SECURITY)
+        if (a.severity !== Severity.CRITICAL && b.severity === Severity.CRITICAL)
             return 1;
-        return a.localeCompare(b);
+        return a.name.localeCompare(b.name);
     });
 
+    let selectColumn = [];
+    if (partialUpdates) {
+        selectColumn = [
+            { title: "", props: { hidden: true, 'aria-label': _("Select update") } }
+        ];
+    }
     return (
         <ListingTable aria-label={_("Available updates")}
                 gridBreakPoint='grid-lg'
                 columns={[
-                    { title: _("Name"), transforms: [cellWidth(40)] },
-                    { title: _("Version"), transforms: [cellWidth(15)] },
-                    { title: _("Severity"), transforms: [cellWidth(15)] },
-                    { title: _("Details"), transforms: [cellWidth(30)] },
+                    ...selectColumn,
+                    { title: _("Name"), props: { width: 40 } },
+                    { title: _("Version"), props: { width: 15 } },
+                    { title: _("Severity"), props: { width: 15 } },
+                    { title: _("Details"), props: { width: 30 } },
                 ]}
-                rows={update_ids.map(id => updateItem(updates[id], packageNames[id].sort((a, b) => a.name > b.name), id))} />
+                rows={combined_updates.map(update => {
+                    return updateItem(update,
+                                      packageNames[update.id].sort((a, b) => a.name > b.name),
+                                      update.id,
+                                      partialUpdates,
+                    );
+                })
+                } />
     );
 };
 
-class RestartServices extends React.Component {
-    constructor(props) {
-        super(props);
-        this.state = {
-            dialogError: undefined,
-            restartInProgress: false,
-        };
+const formatPackage = pkg => {
+    if (!pkg)
+        return "";
 
-        this.dialogErrorSet = this.dialogErrorSet.bind(this);
-        this.dialogErrorDismiss = this.dialogErrorDismiss.bind(this);
-        this.restart = this.restart.bind(this);
+    let evr = pkg.release ? `${pkg.version}-${pkg.release}` : pkg.version;
+    if (pkg.epoch !== "0")
+        evr = `${pkg.epoch}:${evr}`;
+
+    return `${pkg.name} ${evr} (${pkg.arch})`;
+};
+
+// actions is a chronological list of { status, pkg } events that happen during applying updates
+// status: see STATUS_STRINGS
+const ApplyUpdates = ({ transactionProps, actions, rebootAfter, setRebootAfter }) => {
+    const remain = transactionProps.remaining_time
+        ? timeformat.distanceToNow(new Date().valueOf() + transactionProps.remaining_time * 1000)
+        : null;
+
+    let percentage = transactionProps.percentage || 0;
+    // PackageKit sets this to 101 initially
+    if (percentage > 100)
+        percentage = 0;
+
+    // scroll update log to the bottom, if it already is (almost) at the bottom
+    const log = document.getElementById("update-log");
+    if (log) {
+        if (log.scrollHeight - log.clientHeight <= log.scrollTop + 2)
+            log.scrollTop = log.scrollHeight;
     }
 
-    dialogErrorSet(text, detail) {
-        this.setState({ dialogError: text, dialogErrorDetail: detail });
+    const cancelButton = transactionProps.cancel
+        ? <Button variant="secondary" onClick={transactionProps.cancel} size="sm">{_("Cancel")}</Button>
+        : null;
+
+    if (actions.length === 0 && percentage === 0) {
+        return <EmptyStatePanel title={ _("Initializing...") }
+                                headingLevel="h5"
+                                secondary={cancelButton}
+                                loading
+        />;
     }
 
-    dialogErrorDismiss() {
-        this.setState({ dialogError: undefined });
-    }
-
-    restart() {
-        // make sure cockpit package is the last to restart
-        const daemons = this.props.tracerPackages.daemons.sort((a, b) => {
-            if (a.includes("cockpit") && b.includes("cockpit"))
-                return 0;
-            if (a.includes("cockpit"))
-                return 1;
-            return a.localeCompare(b);
-        });
-        const restarts = daemons.map(service => cockpit.spawn(["systemctl", "restart", service + ".service"], { superuser: "required", err: "message" }));
-        this.setState({ restartInProgress: true });
-        Promise.all(restarts)
-                .then(() => {
-                    this.props.onValueChanged({ tracerPackages: { reboot: this.props.tracerPackages.reboot, daemons: [], manual: this.props.tracerPackages.manual } });
-                    if (this.props.state === "updateSuccess")
-                        this.props.loadUpdates();
-                    this.setState({ restartInProgress: false });
-                    this.props.close();
-                })
-                .catch(ex => {
-                    this.dialogErrorSet(_("Failed to restart service"), ex.message);
-                    // call Tracer again to see what services remain
-                    this.props.callTracer(null);
-                });
-    }
-
-    render() {
-        let body;
-        if (this.props.tracerRunning) {
-            body = (<>
-                <div className="spinner spinner-xs spinner-inline" />
-                <p>{_("Reloading the state of remaining services")}</p>
-            </>);
-        } else if (this.props.tracerPackages.daemons.length > 0) {
-            body = (<>
-                {cockpit.ngettext("The following service will be restarted:", "The following services will be restarted:", this.props.tracerPackages.daemons.length)}
-                <TwoColumnContent list={this.props.tracerPackages.daemons} flexClassName="restart-services-modal-body" />
-            </>);
-        }
-
-        return (
-            <Modal id="restart-services-modal" isOpen
-                   position="top"
-                   variant="medium"
-                   onClose={this.props.close}
-                   title={_("Restart services")}
-                   footer={
-                       <>
-                           {this.state.dialogError && <ModalError dialogError={this.state.dialogError} dialogErrorDetail={this.state.dialogErrorDetail} />}
-                           {this.props.tracerPackages.daemons.includes("cockpit") &&
-                               <Alert variant="warning"
-                                   title={_("Web Console will restart")}
-                                   isInline>
-                                   <p>
-                                       {_("When the Web Console is restarted, you will no longer see progress information. However, the update process will continue in the background. Reconnect to continue watching the update process.")}
-                                   </p>
-                               </Alert>}
-                           <Button variant='primary'
-                               isDisabled={ this.state.restartInProgress }
-                               onClick={ this.restart }>
-                               {_("Restart services")}
-                           </Button>
-                           <Button variant='link' className='btn-cancel' onClick={ this.props.close }>
-                               {_("Cancel")}
-                           </Button>
-                       </>
-                   }>
-                {body}
-            </Modal>
-        );
-    }
-}
-
-class ApplyUpdates extends React.Component {
-    constructor() {
-        super();
-        // actions is a chronological list of { status: PK_STATUS_*, package: "name version" } events
-        // that happen during applying updates
-        this.state = { percentage: 0, timeRemaining: null, actions: [] };
-    }
-
-    componentDidMount() {
-        this._mounted = true;
-        const transactionPath = this.props.transaction;
-
-        PK.watchTransaction(transactionPath, {
-            Package: (info, packageId) => {
-                const pfields = packageId.split(";");
-
-                // small timeout to avoid excessive overlaps from the next PackageKit progress signal
-                PK.call(transactionPath, "org.freedesktop.DBus.Properties", "GetAll", [PK.transactionInterface], { timeout: 500 })
-                        .done(reply => {
-                            if (this._mounted === false)
-                                return;
-
-                            const percent = reply[0].Percentage.v;
-                            let remain = -1;
-                            if ("RemainingTime" in reply[0])
-                                remain = reply[0].RemainingTime.v;
-                            // info: see PK_STATUS_* at https://github.com/PackageKit/PackageKit/blob/main/lib/packagekit-glib2/pk-enum.h
-                            const newActions = this.state.actions.slice();
-                            newActions.push({ status: info, package: pfields[0] + " " + pfields[1] + " (" + pfields[2] + ")" });
-
-                            const log = document.getElementById("update-log");
-                            let atBottom = false;
-                            if (log) {
-                                if (log.scrollHeight - log.clientHeight <= log.scrollTop + 2)
-                                    atBottom = true;
-                            }
-
-                            this.setState({
-                                actions: newActions,
-                                percentage: percent <= 100 ? percent : 0,
-                                timeRemaining: remain > 0 ? remain : null
-                            });
-
-                            // scroll update log to the bottom, if it already is (almost) at the bottom
-                            if (log && atBottom)
-                                log.scrollTop = log.scrollHeight;
-                        });
-            },
-        });
-    }
-
-    componentWillUnmount() {
-        this._mounted = false;
-    }
-
-    render() {
-        const cancelButton = (
-            <Button className={this.state.actions.length !== 0 && "progress-cancel"}
-                   variant="secondary"
-                   onClick={this.props.onCancel}
-                   isDisabled={!this.props.allowCancel}>
-                {_("Cancel")}
-            </Button>
-        );
-        if (this.state.actions.length === 0) {
-            return <EmptyStatePanel title={ _("Initializing...") }
-                                    headingLevel="h5"
-                                    titleSize="4xl"
-                                    secondary={cancelButton}
-                                    loading />;
-        }
-
-        const lastAction = this.state.actions[this.state.actions.length - 1];
-        const timeRemaining = this.state.timeRemaining && timeformat.distanceToNow(new Date().valueOf() + this.state.timeRemaining * 1000);
-        return (
-            <>
-                <div className="progress-main-view">
-                    <div className="progress-description">
-                        <Spinner isSVG size="sm" />
-                        <strong>{ PK_STATUS_STRINGS[lastAction.status] || PK_STATUS_STRINGS[PK.Enum.STATUS_UPDATE] }</strong>
-                        &nbsp;{lastAction.package}
+    const lastAction = actions[actions.length - 1];
+    // when resuming an upgrade, we did not get any Package signal yet; fall back to LastPackage
+    const curPackage = formatPackage(lastAction?.pkg || transactionProps.last_package || "");
+    return (
+        <div className="progress-main-view">
+            <Grid hasGutter>
+                <GridItem span={12}>
+                    <div className="progress-description pf-v6-u-display-flex">
+                        <Spinner size="md" isInline />
+                        <strong>{STATUS_STRINGS[lastAction?.status] || STATUS_STRINGS[UpdateProgressType.UPDATING]}</strong>
+                        &nbsp;
+                        <Truncate content={curPackage} />
                     </div>
-                    <Progress title={timeRemaining} value={this.state.percentage} />
-                    {cancelButton}
-                </div>
+                    <Progress title={remain}
+                              aria-label={remain ? _("Time remaining: ") : _("Update progress")}
+                              value={percentage}
+                              size={ProgressSize.sm}
+                              className="pf-v6-u-mb-xs" />
+                </GridItem>
 
-                <div className="update-log">
-                    <ExpandableSection toggleText={_("Update log")} onToggle={() => {
+                <GridItem span={3}>{cancelButton}</GridItem>
+
+                <GridItem span={12}>
+                    <Switch id="reboot-after" isChecked={rebootAfter}
+                            label={ _("Reboot after completion") }
+                            onChange={setRebootAfter} />
+                </GridItem>
+
+                <GridItem span={12} className="update-log">
+                    <ExpandableSection toggleText={_("View update log")} onToggle={() => {
                         // always scroll down on expansion
                         const log = document.getElementById("update-log");
                         log.scrollTop = log.scrollHeight;
@@ -575,73 +799,50 @@ class ApplyUpdates extends React.Component {
                         <div id="update-log" className="update-log-content">
                             <table>
                                 <tbody>
-                                    { this.state.actions.slice(0, -1).map((action, i) => (
-                                        <tr key={action.package + i}>
-                                            <th>{PK_STATUS_LOG_STRINGS[action.status] || PK_STATUS_LOG_STRINGS[PK.Enum.STATUS_UPDATE]}</th>
-                                            <td>{action.package}</td>
+                                    { actions.slice(0, -1).map((action, i) => (
+                                        <tr key={i}>
+                                            <th>{STATUS_LOG_STRINGS[action.status] || STATUS_LOG_STRINGS[UpdateProgressType.UPDATING]}</th>
+                                            <td>{formatPackage(action.pkg)}</td>
                                         </tr>)) }
                                 </tbody>
                             </table>
                         </div>
                     </ExpandableSection>
-                </div>
-            </>
-        );
-    }
-}
-
-const TwoColumnContent = ({ list, flexClassName }) => {
-    const half = Math.round(list.length / 2);
-    const col1 = list.slice(0, half);
-    const col2 = list.slice(half);
-    return (
-        <Flex className={flexClassName}>
-            <FlexItem flex={{ default: 'flex_1' }}>
-                <TextContent>
-                    <TextList>
-                        {col1.map(item => (<TextListItem key={item}>{item}</TextListItem>))}
-                    </TextList>
-                </TextContent>
-            </FlexItem>
-            {col2.length > 0 && <FlexItem flex={{ default: 'flex_1' }}>
-                <TextContent>
-                    <TextList>
-                        {col2.map(item => (<TextListItem key={item}>{item}</TextListItem>))}
-                    </TextList>
-                </TextContent>
-            </FlexItem>}
-        </Flex>
+                </GridItem>
+            </Grid>
+        </div>
     );
 };
 
-const TwoColumnTitle = ({ icon, str }) => {
-    return (<>
-        {icon}
-        <span className="update-success-table-title">
-            {str}
-        </span>
-    </>);
-};
+const UpdateSuccess = ({ onIgnore, openServiceRestartDialog, openRebootDialog, restart, manual, reboot, checkRestartAvailable, history }) => {
+    if (!checkRestartAvailable) {
+        /* tracer is not available any more in RHEL 10; as a special case, if only kpatch and kernel were
+         * updated, don't reboot (as that's their whole raison d'être) */
+        const pkgs = Object.keys(history[0]?.packages ?? {});
+        const only_kpatch = pkgs.filter(p => p.startsWith("kpatch")).length > 0 &&
+                            pkgs.filter(p => !p.startsWith("kernel") && !p.startsWith("kpatch")).length === 0;
 
-const UpdateSuccess = ({ onIgnore, openServiceRestartDialog, openRebootDialog, restart, manual, reboot, tracerAvailable, history }) => {
-    if (!tracerAvailable) {
+        const paragraph = only_kpatch ? null : _("Updated packages may require a reboot to take effect.");
+        const actions = only_kpatch
+            ? <Button id="ignore" variant="primary" onClick={onIgnore}>{_("Continue")}</Button>
+            : <>
+                <Button id="reboot-system" variant="primary" onClick={openRebootDialog}>{_("Reboot system...")}</Button>
+                <Button id="ignore" variant="link" onClick={onIgnore}>{_("Ignore")}</Button>
+            </>;
+
         return (<>
             <EmptyStatePanel icon={RebootingIcon}
                              title={ _("Update was successful") }
                              headingLevel="h5"
-                             titleSize="4xl"
-                             paragraph={ _("Updated packages may require a reboot to take effect.") }
-                             secondary={
-                                 <>
-                                     <Button id="reboot-system" variant="primary" onClick={openRebootDialog}>{_("Reboot system...")}</Button>
-                                     <Button id="ignore" variant="link" onClick={onIgnore}>{_("Ignore")}</Button>
-                                 </>
-                             } />
+                             paragraph={paragraph}
+                             secondary={actions} />
+            { history[0]?.packages &&
             <div className="flow-list-blank-slate">
                 <ExpandableSection toggleText={_("Package information")}>
-                    <PackageList packages={history[0]} />
+                    <PackageList packages={history[0].packages} />
                 </ExpandableSection>
             </div>
+            }
         </>);
     }
 
@@ -694,10 +895,11 @@ const UpdateSuccess = ({ onIgnore, openServiceRestartDialog, openRebootDialog, r
         });
     }
 
+    const showReboot = reboot.length > 0 || manual.length > 0;
+
     return (<>
         <EmptyStatePanel title={ _("Update was successful") }
             headingLevel="h5"
-            titleSize="4xl"
             secondary={
                 <>
                     { entries.length > 0 && <ListingTable aria-label={_("Update Success Table")}
@@ -706,41 +908,44 @@ const UpdateSuccess = ({ onIgnore, openServiceRestartDialog, openRebootDialog, r
                         className="updates-success-table"
                         rows={entries} /> }
                     <div className="update-success-actions">
-                        { (reboot.length > 0 || manual.length > 0) && <Button id="reboot-system" variant="primary" onClick={openRebootDialog}>{_("Reboot system...")}</Button> }
-                        { restart.length > 0 && <Button id="choose-service" variant={reboot.length > 0 ? "secondary" : "primary"} onClick={openServiceRestartDialog}>{_("Restart services...")}</Button> }
+                        { showReboot && <Button id="reboot-system" variant="primary" onClick={openRebootDialog}>{_("Reboot system...")}</Button> }
+                        { restart.length > 0 && <Button id="choose-service" variant={showReboot ? "secondary" : "primary"} onClick={openServiceRestartDialog}>{_("Restart services...")}</Button> }
                         { reboot.length > 0 || restart.length > 0 || manual.length > 0
                             ? <Button id="ignore" variant="link" onClick={onIgnore}>{_("Ignore")}</Button>
                             : <Button id="ignore" variant="primary" onClick={onIgnore}>{_("Continue")}</Button> }
                     </div>
                 </>
             } />
+        { history[0]?.packages &&
         <div className="flow-list-blank-slate">
             <ExpandableSection toggleText={_("Package information")}>
-                <PackageList packages={history[0]} />
+                <PackageList packages={history[0].packages} />
             </ExpandableSection>
         </div>
+        }
     </>);
 };
 
-const UpdatesStatus = ({ updates, highestSeverity, timeSinceRefresh, tracerPackages, onValueChanged }) => {
-    const numUpdates = Object.keys(updates).length;
+const UpdatesStatus = ({ updates, highestSeverity, timeSinceRefresh, restartPackages, onValueChanged }) => {
+    const numUpdates = updates.length;
     const numSecurity = count_security_updates(updates);
-    const numRestartServices = tracerPackages.daemons.length;
-    const numManualSoftware = tracerPackages.manual.length;
-    const numRebootPackages = tracerPackages.reboot.length;
+    const numRestartServices = restartPackages.daemons.length;
+    const numManualSoftware = restartPackages.manual.length;
+    const numRebootPackages = restartPackages.reboot.length;
     let lastChecked;
-    if (timeSinceRefresh !== null)
-        lastChecked = cockpit.format(_("Last checked: $0"), timeformat.distanceToNow(new Date().valueOf() - timeSinceRefresh * 1000, true));
+    // PackageKit returns G_MAXUINT if the db was never checked.
+    if (timeSinceRefresh !== null && timeSinceRefresh !== 2 ** 32 - 1)
+        lastChecked = cockpit.format(_("Last checked: $0"), timeformat.distanceToNow(new Date().valueOf() - timeSinceRefresh * 1000));
 
     const notifications = [];
     if (numUpdates > 0) {
-        if (numUpdates == numSecurity) {
+        if (numUpdates === numSecurity) {
             const stateStr = cockpit.ngettext("$0 security fix available", "$0 security fixes available", numSecurity);
             notifications.push({
                 id: "security-updates-available",
                 stateStr: cockpit.format(stateStr, numSecurity),
                 icon: getSeverityIcon(highestSeverity),
-                secondary: <Text id="last-checked" component={TextVariants.small}>{lastChecked}</Text>
+                secondary: <Content id="last-checked" component={ContentVariants.small}>{lastChecked}</Content>
             });
         } else {
             let stateStr = cockpit.ngettext("$0 update available", "$0 updates available", numUpdates);
@@ -750,7 +955,7 @@ const UpdatesStatus = ({ updates, highestSeverity, timeSinceRefresh, tracerPacka
                 id: "updates-available",
                 stateStr: cockpit.format(stateStr, numUpdates, numSecurity),
                 icon: getSeverityIcon(highestSeverity),
-                secondary: <Text id="last-checked" component={TextVariants.small}>{lastChecked}</Text>
+                secondary: <Content id="last-checked" component={ContentVariants.small}>{lastChecked}</Content>
             });
         }
     } else if (!numRestartServices && !numRebootPackages && !numManualSoftware) {
@@ -758,7 +963,7 @@ const UpdatesStatus = ({ updates, highestSeverity, timeSinceRefresh, tracerPacka
             id: "system-up-to-date",
             stateStr: STATE_HEADINGS.uptodate,
             icon: <CheckIcon color="green" />,
-            secondary: <Text id="last-checked" component={TextVariants.small}>{lastChecked}</Text>
+            secondary: <Content id="last-checked" component={ContentVariants.small}>{lastChecked}</Content>
         });
     }
 
@@ -791,7 +996,7 @@ const UpdatesStatus = ({ updates, highestSeverity, timeSinceRefresh, tracerPacka
             id: "processes-need-restart",
             stateStr: _("Some software needs to be restarted manually"),
             icon: <ProcessAutomationIcon />,
-            secondary: <Text component={TextVariants.small}>{tracerPackages.manual.join(", ")}</Text>
+            secondary: <Content component={ContentVariants.small}>{restartPackages.manual.join(", ")}</Content>
         });
     }
 
@@ -805,7 +1010,7 @@ const UpdatesStatus = ({ updates, highestSeverity, timeSinceRefresh, tracerPacka
                     <FlexItem>
                         <Stack>
                             <StackItem>
-                                <Text component={TextVariants.p}>{notification.stateStr}</Text>
+                                <Content component={ContentVariants.p}>{notification.stateStr}</Content>
                             </StackItem>
                             <StackItem>
                                 { notification.secondary }
@@ -822,31 +1027,36 @@ class CardsPage extends React.Component {
     constructor() {
         super();
         this.state = {
-            backend: undefined,
+            autoupdates_backend: undefined,
         };
     }
 
     componentDidMount() {
-        getBackend().then(b => { this.setState({ backend: b }) });
+        getBackend(this.props.backend).then(b => { this.setState({ autoupdates_backend: b }) });
     }
 
     render() {
+        const isRHEL = cockpit.info.os_release && cockpit.info.os_release?.ID === "rhel";
         const cardContents = [];
         let settingsContent = null;
         const statusContent = <Stack hasGutter>
             <UpdatesStatus key="updates-status"
                                 updates={this.props.updates}
                                 onValueChanged={this.props.onValueChanged}
-                                tracerPackages={this.props.tracerPackages}
+                                restartPackages={this.props.restartPackages}
                                 highestSeverity={this.props.highestSeverity}
                                 timeSinceRefresh={this.props.timeSinceRefresh} />
+            {isRHEL &&
             <KpatchStatus />
+            }
         </Stack>;
 
-        if (this.state.backend) {
+        if (this.state.autoupdates_backend) {
             settingsContent = <Stack hasGutter>
-                <AutoUpdates backend={this.state.backend} privileged={this.props.privileged} />
+                <AutoUpdates privileged={this.props.privileged} packagekit_backend={this.props.backend} initial_backend={this.state.autoupdates_backend} />
+                {isRHEL &&
                 <KpatchSettings privileged={this.props.privileged} />
+                }
             </Stack>;
         }
 
@@ -855,7 +1065,7 @@ class CardsPage extends React.Component {
             className: settingsContent !== null ? "ct-card-info" : "",
             title: _("Status"),
             actions: (<Tooltip content={_("Check for updates")}>
-                <Button variant="secondary" onClick={this.props.handleRefresh}><RedoIcon /></Button>
+                <Button icon={<RedoIcon />} variant="secondary" onClick={this.props.handleRefresh} />
             </Tooltip>),
             body: statusContent,
         });
@@ -874,31 +1084,21 @@ class CardsPage extends React.Component {
                 id: "available-updates",
                 title: _("Available updates"),
                 actions: (<div className="pk-updates--header--actions">
-                    {this.props.cockpitUpdate &&
-                        <Flex flex={{ default: 'inlineFlex' }} className="cockpit-update-warning">
-                            <FlexItem>
-                                <ExclamationTriangleIcon className="ct-icon-exclamation-triangle cockpit-update-warning-icon" size="sm" />
-                                <strong className="cockpit-update-warning-text">
-                                    <span className="pf-screen-reader">{_("Danger alert:")}</span>
-                                    {_("Web Console will restart")}
-                                </strong>
-                            </FlexItem>
-                            <FlexItem>
-                                <Popover aria-label="More information popover"
-                                         bodyContent={_("When the Web Console is restarted, you will no longer see progress information. However, the update process will continue in the background. Reconnect to continue watching the update process.")}>
-                                    <Button variant="link" isInline>{_("More info...")}</Button>
-                                </Popover>
-                            </FlexItem>
-                        </Flex>}
+                    <WebConsoleRestartWarn updates={this.props.updates} />
+                    {this.props.applyKpatches}
                     {this.props.applySecurity}
-                    {this.props.applyAll}
+                    {this.props.applySelected}
                 </div>),
                 containsList: true,
-                body: <UpdatesList updates={this.props.updates} />
+                body: <UpdatesList updates={this.props.updates} partialUpdates={this.props.partialUpdates} />
             });
         }
 
-        if ((!this.state.backend || !this.state.backend.enabled) && this.props.history.length > 0) { // automatic updates are not tracked by PackageKit, hide history when they are enabled
+        // Automatic updates are not tracked by PackageKit, hide history when
+        // they are enabled. dnf5daemon reads dnf's own history, which includes
+        // automatic updates and the dnf cli.
+        const autoupdates_disabled = this.state.autoupdates_backend !== undefined && !this.state.autoupdates_backend?.enabled;
+        if ((this.props.packageManagerName === PackageManagerName.DNF5DAEMON || autoupdates_disabled) && this.props.history.length > 0) {
             cardContents.push({
                 id: "update-history",
                 title: _("Update history"),
@@ -910,9 +1110,8 @@ class CardsPage extends React.Component {
         return cardContents.map(card => {
             return (
                 <Card key={card.id} className={card.className} id={card.id}>
-                    <CardHeader>
-                        {card.actions && <CardActions>{card.actions}</CardActions>}
-                        <CardTitle><h2>{card.title}</h2></CardTitle>
+                    <CardHeader actions={{ actions: card.actions }}>
+                        <CardTitle component="h2">{card.title}</CardTitle>
                     </CardHeader>
                     <CardBody className={card.containsList ? "contains-list" : null}>
                         {card.body}
@@ -929,106 +1128,192 @@ class OsUpdates extends React.Component {
         this.state = {
             state: "loading",
             errorMessages: [],
-            updates: {},
+            updates: [],
             timeSinceRefresh: null,
             loadPercent: null,
             cockpitUpdate: false,
             haveOsRepo: null,
-            allowCancel: null,
+            applyTransactionProps: {},
+            applyActions: [],
             history: [],
             unregistered: false,
             privileged: false,
             autoUpdatesEnabled: undefined,
-            tracerPackages: { daemons: [], manual: [], reboot: [] },
-            tracerAvailable: false,
-            tracerRunning: false,
+            restartPackages: { daemons: [], manual: [], reboot: [] },
+            checkRestartAvailable: false,
+            checkRestartRunning: false,
             showRestartServicesDialog: false,
             showRebootSystemDialog: false,
-            backend: "",
+            rebootAfterSuccess: false,
+            partialUpdates: false,
         };
         this.handleLoadError = this.handleLoadError.bind(this);
         this.handleRefresh = this.handleRefresh.bind(this);
         this.loadUpdates = this.loadUpdates.bind(this);
         this.onValueChanged = this.onValueChanged.bind(this);
+        this.checkNeedsRestart = this.checkNeedsRestart.bind(this);
 
-        superuser.addEventListener("changed", () => {
-            this.setState({ privileged: superuser.allowed });
-            // get out of error state when switching from unprivileged to privileged
-            if (superuser.allowed && this.state.state.indexOf("Error") >= 0)
-                this.loadUpdates();
-        });
+        this.packageManager = null;
+        this.backend = "";
     }
 
     onValueChanged(key, value) {
         this.setState({ [key]: value });
     }
 
-    componentDidMount() {
+    async componentDidMount() {
         this._mounted = true;
-        this.callTracer(null);
+        this.checkNeedsRestart();
 
-        PK.getBackendName().then(reply => {
-            this.setState({ backend: reply[0].v });
-        });
+        superuser.addEventListener("changed", this.handleSuperUserChange);
+
+        this.packageManager = await getPackageManager(!await is_dnf5daemon_os());
+        this.backend = await this.packageManager.get_backend();
+        const partialUpdates = is_partial_updates_supported(this.backend);
+        this.setState({ partialUpdates });
 
         // check if there is an upgrade in progress already; if so, switch to "applying" state right away
-        PK.call("/org/freedesktop/PackageKit", "org.freedesktop.PackageKit", "GetTransactionList", [])
-                .done(result => {
-                    if (!this._mounted)
-                        return;
+        try {
+            const running_update = await this.packageManager.get_running_update({
+                on_package: (status, pkg) => this.setState(prevState =>
+                    ({ applyActions: [...prevState.applyActions, { status, pkg }] })
+                ),
+                on_notify: (notify) => this.setState(prevState =>
+                    ({ applyTransactionProps: { ...prevState.applyTransactionProps, ...notify } })
+                ),
+            });
 
-                    const transactions = result[0];
-                    const promises = transactions.map(transactionPath => PK.call(
-                        transactionPath, "org.freedesktop.DBus.Properties", "Get", [PK.transactionInterface, "Role"]));
+            if (!this._mounted)
+                return;
 
-                    Promise.all(promises)
-                            .then(roles => {
-                                // any transaction with UPDATE_PACKAGES role?
-                                for (let idx = 0; idx < roles.length; ++idx) {
-                                    if (roles[idx][0].v === PK.Enum.ROLE_UPDATE_PACKAGES) {
-                                        this.watchUpdates(transactions[idx]);
-                                        return;
-                                    }
-                                }
-
-                                // no running updates found, proceed to showing available updates
-                                this.initialLoadOrRefresh();
-                            })
-                            .catch(ex => {
-                                console.warn("GetTransactionList: failed to read PackageKit transaction roles:", ex.message);
-                                // be robust, try to continue with loading updates anyway
-                                this.initialLoadOrRefresh();
-                            });
-                })
-                .fail(this.handleLoadError);
+            if (running_update) {
+                this.setState({ state: "applying", applyTransactionProps: {}, applyActions: [] });
+                this.handleRunningUpdate(running_update.promise);
+            } else {
+                // no running updates found, proceed to showing available updates
+                this.initialLoadOrRefresh();
+            }
+        } catch (err) {
+            this.handleLoadError(err);
+        }
     }
 
     componentWillUnmount() {
         this._mounted = false;
+        superuser.removeEventListener("changed", this.handleSuperUserChange);
     }
 
-    callTracer(state) {
-        this.setState({ tracerRunning: true });
-        python.spawn(callTracerScript, null, { err: "message", superuser: "require" })
-                .then(output => {
-                    const tracerPackages = JSON.parse(output);
-                    // Filter out duplicates
-                    tracerPackages.reboot = [...new Set(shortenCockpitWsInstance(tracerPackages.reboot))];
-                    tracerPackages.daemons = [...new Set(shortenCockpitWsInstance(tracerPackages.daemons))];
-                    tracerPackages.manual = [...new Set(shortenCockpitWsInstance(tracerPackages.manual))];
-                    const nextState = { tracerAvailable: true, tracerRunning: false, tracerPackages: tracerPackages };
-                    if (state)
-                        nextState.state = state;
+    handleSuperUserChange = () => {
+        this.setState({ privileged: superuser.allowed });
+        // get out of error state when switching from unprivileged to privileged
+        if (superuser.allowed && this.state.state.indexOf("Error") >= 0)
+            this.loadUpdates();
+    };
 
-                    this.setState(nextState);
+    checkNeedsRestart() {
+        this.setState({ checkRestartRunning: true });
+        return python.spawn(callTracerScript, undefined, { err: "message", superuser: "require" })
+                .then(output => {
+                    debug("tracer succeeded, output:", output);
+                    const restartPackages = JSON.parse(output);
+                    // Filter out duplicates
+                    restartPackages.reboot = deduplicate(shortenCockpitWsInstance(restartPackages.reboot));
+                    restartPackages.daemons = deduplicate(shortenCockpitWsInstance(restartPackages.daemons));
+                    restartPackages.manual = deduplicate(shortenCockpitWsInstance(restartPackages.manual));
+                    debug("tracer parsed restartPackages:", JSON.stringify(restartPackages));
+                    this.setState({ checkRestartAvailable: true, checkRestartRunning: false, restartPackages });
                 })
                 .catch((exception, data) => {
-                    console.error(`Tracer failed: "${JSON.stringify(exception)}", data: "${JSON.stringify(data)}"`);
+                    // tracer not installed or supported (like on Arch)? then fall back to dnf needs-restarting
+                    if (exception.message?.includes("ModuleNotFoundError") ||
+                        exception.message?.includes("UnsupportedDistribution")) {
+                        debug('tracer not installed:', JSON.stringify(exception), "trying dnf needs-restarting");
+                        return this.checkDnfNeedsRestarting();
+                    }
+
+                    // log the error except for some common cases: polkit does not allow it
+                    if (exception.problem !== "access-denied" &&
+                        // or unprivileged session
+                        exception.problem !== "authentication-failed" &&
+                        // or the session goes away while checking
+                        exception.problem !== "terminated")
+                        console.error(`Tracer failed: "${JSON.stringify(exception)}", data: "${JSON.stringify(data)}"`);
+                    else
+                        debug('tracer failed for uninteresting reason:', JSON.stringify(exception));
+
                     // When tracer fails, act like it's not available (demand reboot after every update)
-                    const nextState = { tracerAvailable: false, tracerRunning: false, tracerPackages: { reboot: [], daemons: [], manual: [] } };
-                    if (state)
-                        nextState.state = state;
-                    this.setState(nextState);
+                    this.setState({
+                        checkRestartAvailable: false,
+                        checkRestartRunning: false,
+                        restartPackages: { reboot: [], daemons: [], manual: [] },
+                    });
+                });
+    }
+
+    checkDnfNeedsRestarting() {
+        const restartPackages = { reboot: [], daemons: [], manual: [] };
+
+        // needs-restarting has no machine-readable API: https://issues.redhat.com/browse/RHEL-56139
+        // dnf5 needs-restarting also has no machine-readable API: https://github.com/rpm-software-management/dnf5/issues/2341
+        // --exclude-services was added much later, so check that first
+        return cockpit.spawn(["dnf", "needs-restarting", "--exclude-services"], { err: "message", superuser: "require" })
+                .then(outManual => {
+                    debug("dnf needs-restarting --exclude-services succeeded:", outManual);
+                    // format: "pid : argv", e.g. "1234 : mydaemon 3600"
+                    outManual.trim()
+                            .split("\n")
+                            // HACK: https://issues.redhat.com/browse/RHEL-84657
+                            .filter(line => line.match(/^\d+ : /))
+                            .forEach(line => !line || restartPackages.manual.push(line));
+
+                    return Promise.allSettled([
+                        cockpit.spawn(["dnf", "needs-restarting", "--services"], { err: "message", superuser: "require" }),
+                        // we can't get stdout for a failing process, thus needs script
+                        cockpit.script("! dnf needs-restarting --reboothint", undefined, { err: "message", superuser: "require" }),
+                    ])
+                            .then(([serviceResult, rebootResult]) => {
+                                // --services format: one unit name per line
+                                if (serviceResult.status === 'fulfilled') {
+                                    debug("dnf needs-restarting --services succeeded:", serviceResult.value);
+                                    serviceResult.value.trim()
+                                            .split("\n")
+                                            // HACK: https://issues.redhat.com/browse/RHEL-84657
+                                            .filter(line => line.endsWith(".service"))
+                                            .forEach(line => restartPackages.daemons.push(line));
+                                } else {
+                                    console.error("dnf needs-restarting --services failed:", JSON.stringify(serviceResult.reason));
+                                }
+
+                                // --reboothint format: "  * kernel-rt" plus header/footer; exit nonzero iff reboot required, inverted above
+                                if (rebootResult.status === 'fulfilled') {
+                                    debug("dnf needs-restarting --reboothint exited nonzero, wants reboot:", rebootResult.value);
+                                    rebootResult.value.split("\n").forEach(line => {
+                                        if (line.startsWith("  * "))
+                                            restartPackages.reboot.push(line.substring(4));
+                                    });
+                                } else {
+                                    debug("dnf needs-restarting --reboothint exited zero, no reboot");
+                                }
+
+                                debug("dnf needs-restarting parsed packages:", JSON.stringify(restartPackages));
+                                this.setState({ checkRestartAvailable: true, checkRestartRunning: false, restartPackages });
+                            });
+                })
+                .catch(ex => {
+                    // log the error except for some common cases: no dnf
+                    if (ex.problem !== "not-found" &&
+                        // plugin does not support --exclude-services
+                        !ex.message.includes("usage:") &&
+                        // polkit does not allow it
+                        ex.problem !== "access-denied" &&
+                        // or unprivileged session
+                        ex.problem !== "authentication-failed" &&
+                        // or the session goes away while checking
+                        ex.problem !== "terminated")
+                        console.error("dnf needs-restarting failed:", ex.toString());
+
+                    // act like it's not available (demand reboot after every update)
+                    this.setState({ checkRestartAvailable: false, checkRestartRunning: false, restartPackages });
                 });
     }
 
@@ -1038,149 +1323,52 @@ class OsUpdates extends React.Component {
         if (!this._mounted)
             return;
 
-        if (ex.problem === "not-found")
+        if (ex.problem === "not-found" || ex.name?.includes("DBus.Error.ServiceUnknown"))
             ex = _("PackageKit is not installed");
-        this.state.errorMessages.push(ex.detail || ex.message || ex);
-        this.setState({ state: "loadError" });
-    }
-
-    removeHeading(text) {
-        // on Debian the update_text starts with "== version ==" which is
-        // redundant; we don't want Markdown headings in the table
-        if (text)
-            return text.trim().replace(/^== .* ==\n/, "")
-                    .trim();
-        return text;
-    }
-
-    loadUpdateDetails(pkg_ids) {
-        const limit = 500; // Load iteratively to avoid exceeding cockpit-ws frame size
-        PK.cancellableTransaction("GetUpdateDetail", [pkg_ids.slice(0, limit)], null, {
-            UpdateDetail: (packageId, updates, obsoletes, vendor_urls, bug_urls, cve_urls, restart,
-                update_text, changelog /* state, issued, updated */) => {
-                const u = this.state.updates[packageId];
-                u.vendor_urls = vendor_urls;
-                // HACK: bug_urls and cve_urls also contain titles, in a not-quite-predictable order; ignore them,
-                // only pick out http[s] URLs (https://bugs.freedesktop.org/show_bug.cgi?id=104552)
-                if (bug_urls)
-                    bug_urls = bug_urls.filter(url => url.match(/^https?:\/\//));
-                if (cve_urls)
-                    cve_urls = cve_urls.filter(url => url.match(/^https?:\/\//));
-
-                u.description = this.removeHeading(update_text) || changelog;
-                if (update_text)
-                    u.markdown = true;
-                u.bug_urls = deduplicate(bug_urls);
-                // many backends don't support proper severities; parse CVEs from description as a fallback
-                u.cve_urls = deduplicate(cve_urls && cve_urls.length > 0 ? cve_urls : parseCVEs(u.description));
-                if (u.cve_urls && u.cve_urls.length > 0)
-                    u.severity = PK.Enum.INFO_SECURITY;
-                u.vendor_urls = vendor_urls || [];
-                // u.restart = restart; // broken (always "1") at least in Fedora
-
-                this.setState({ updates: this.state.updates });
-            },
-        })
-                .then(() => {
-                    if (pkg_ids.length <= limit)
-                        this.setState({ state: "available" });
-                    else
-                        this.loadUpdateDetails(pkg_ids.slice(limit));
-                })
-                .catch(ex => {
-                    console.warn("GetUpdateDetail failed:", JSON.stringify(ex));
-                    // still show available updates, with reduced detail
-                    this.setState({ state: "available" });
-                });
+        this.setState(prevState => ({ errorMessages: [...prevState.errorMessages, ex.detail || ex.message || ex], state: "loadError" }));
     }
 
     loadUpdates() {
-        const updates = {};
         let cockpitUpdate = false;
 
         this.setState({ state: "loading" });
 
         // check if there is an available version of coreutils; this is a heuristics for unregistered RHEL
         // systems to see if they need a subscription to get "proper" OS updates
-        let have_coreutils = false;
-        PK.cancellableTransaction(
-            "Resolve",
-            [PK.Enum.FILTER_ARCH | PK.Enum.FILTER_NEWEST | PK.Enum.FILTER_NOT_INSTALLED, ["coreutils"]],
-            null,
-            {
-                Package: (info, package_id) => { have_coreutils = true }
-            })
-                .then(() => this.setState({ haveOsRepo: have_coreutils }),
+        this.packageManager.is_available(["coreutils"])
+                .then((have_coreutils) => this.setState({ haveOsRepo: have_coreutils }),
                       ex => console.warn("Resolving coreutils failed:", JSON.stringify(ex)))
-                .then(() => PK.cancellableTransaction(
-                    "GetUpdates", [0],
-                    data => this.setState({ state: data.waiting ? "locked" : "loading" }),
-                    {
-                        Package: (info, packageId, _summary) => {
-                            const id_fields = packageId.split(";");
-                            packageSummaries[id_fields[0]] = _summary;
-                            // HACK: dnf backend yields wrong severity with PK < 1.2.4 (https://github.com/PackageKit/PackageKit/issues/268)
-                            if (info < PK.Enum.INFO_LOW || info > PK.Enum.INFO_SECURITY)
-                                info = PK.Enum.INFO_NORMAL;
-                            updates[packageId] = { name: id_fields[0], version: id_fields[1], severity: info, arch: id_fields[2] };
-                            if (id_fields[0] == "cockpit-ws")
+                .then(() => this.packageManager.get_updates(true, null).then(updates => {
+                    debug("GetUpdates result:", updates);
+                    if (updates.length) {
+                        for (const update of updates) {
+                            if (update.name === 'cockpit-ws') {
                                 cockpitUpdate = true;
                             // Arch Linux has no cockpit-ws package
-                            if (id_fields[0] == "cockpit" && this.state.backend === "alpm")
+                            } else if (update.name === 'cockpit' && this.backend === "alpm") {
                                 cockpitUpdate = true;
-                        },
-                    }))
-                .then(() => {
-                    // get the details for all packages
-                    const pkg_ids = Object.keys(updates);
-                    if (pkg_ids.length) {
-                        this.setState({ updates, cockpitUpdate: cockpitUpdate }, () => {
-                            this.loadUpdateDetails(pkg_ids);
-                        });
+                            }
+                        }
+                        this.setState({ updates, cockpitUpdate, state: "available" });
                     } else {
-                        this.setState({ updates: {}, state: "uptodate" });
+                        this.setState({ updates: [], state: "uptodate" });
                     }
                     this.loadHistory();
-                })
+                }))
                 .catch(this.handleLoadError);
     }
 
-    loadHistory() {
-        const history = [];
-
-        // would be nice to filter only for "update-packages" role, but can't here
-        PK.transaction("GetOldTransactions", [0], {
-            Transaction: (objPath, timeSpec, succeeded, role, duration, data) => {
-                if (role !== PK.Enum.ROLE_UPDATE_PACKAGES)
-                    return;
-                    // data looks like:
-                    // downloading\tbash-completion;1:2.6-1.fc26;noarch;updates-testing
-                    // updating\tbash-completion;1:2.6-1.fc26;noarch;updates-testing
-                const pkgs = { _time: Date.parse(timeSpec) };
-                let empty = true;
-                data.split("\n").forEach(line => {
-                    const fields = line.trim().split("\t");
-                    if (fields.length >= 2) {
-                        const pkgId = fields[1].split(";");
-                        pkgs[pkgId[0]] = pkgId[1];
-                        empty = false;
-                    }
-                });
-                if (!empty)
-                    history.unshift(pkgs); // PK reports in time-ascending order, but we want the latest first
-            },
-
-            // only update the state once to avoid flicker
-            Finished: () => {
-                if (history.length > 0)
-                    this.setState({ history: history });
-            }
-        })
-                .catch(ex => console.warn("Failed to load old transactions:", ex));
+    async loadHistory() {
+        try {
+            const history = await this.packageManager.get_history();
+            this.setState({ history });
+        } catch (exc) {
+            console.warn("Failed to load old transactions (history):", exc);
+        }
     }
 
     initialLoadOrRefresh() {
-        PK.watchRedHatSubscription(registered => this.setState({ unregistered: !registered }));
+        watchRedHatSubscription(registered => this.setState({ unregistered: !registered }));
 
         cockpit.addEventListener("visibilitychange", () => {
             if (!cockpit.hidden)
@@ -1193,99 +1381,96 @@ class OsUpdates extends React.Component {
             this.loadUpdates();
     }
 
-    loadOrRefresh(always_load) {
-        PK.call("/org/freedesktop/PackageKit", "org.freedesktop.PackageKit", "GetTimeSinceAction",
-                [PK.Enum.ROLE_REFRESH_CACHE])
-                .done(results => {
-                    const seconds = results[0];
+    async loadOrRefresh(always_load) {
+        try {
+            const seconds = await this.packageManager.get_last_refresh_time();
+            this.setState({ timeSinceRefresh: seconds });
 
-                    this.setState({ timeSinceRefresh: seconds });
-
-                    // automatically trigger refresh for ≥ 1 day or if never refreshed
-                    if (seconds >= 24 * 3600 || seconds < 0)
-                        this.handleRefresh();
-                    else if (always_load)
-                        this.loadUpdates();
-                })
-                .fail(this.handleLoadError);
+            // automatically trigger refresh for ≥ 1 day or if never refreshed
+            if (seconds >= 24 * 3600 || seconds < 0)
+                this.handleRefresh();
+            else if (always_load)
+                this.loadUpdates();
+        } catch (exc) {
+            this.handleLoadError(exc);
+        }
     }
 
-    watchUpdates(transactionPath) {
-        this.setState({ state: "applying", applyTransaction: transactionPath, allowCancel: false });
+    async handleRunningUpdate(promise) {
+        try {
+            this.setState({ applyTransactionProps: {}, applyActions: [] });
+            const status = await promise;
 
-        PK.call(transactionPath, "DBus.Properties", "Get", [PK.transactionInterface, "AllowCancel"])
-                .done(reply => this.setState({ allowCancel: reply[0].v }));
+            switch (status) {
+            case TransactionExitStatus.SUCCESS:
+                this.setState({ state: "loading", loadPercent: null });
+                await this.loadHistory();
 
-        return PK.watchTransaction(transactionPath,
-                                   {
-                                       ErrorCode: (code, details) => this.state.errorMessages.push(details),
+                if (this.state.checkRestartAvailable) {
+                    await this.checkNeedsRestart();
+                }
 
-                                       Finished: exit => {
-                                           this.setState({ applyTransaction: null, allowCancel: null });
+                this.setState({ state: "updateSuccess", loadPercent: null });
+                break;
+            case TransactionExitStatus.CANCELLED:
+                if (this.state.checkRestartAvailable) {
+                    this.setState({ state: "loading", loadPercent: null });
+                    this.checkNeedsRestart();
+                }
 
-                                           if (exit === PK.Enum.EXIT_SUCCESS) {
-                                               if (this.state.tracerAvailable) {
-                                                   this.setState({ state: "loading", loadPercent: null });
-                                                   this.callTracer("updateSuccess");
-                                               } else {
-                                                   this.setState({ state: "updateSuccess", loadPercent: null });
-                                               }
-                                               this.loadHistory();
-                                           } else if (exit === PK.Enum.EXIT_CANCELLED) {
-                                               if (this.state.tracerAvailable) {
-                                                   this.setState({ state: "loading", loadPercent: null });
-                                                   this.callTracer(null);
-                                               }
-                                               this.loadUpdates();
-                                           } else {
-                                               // normally we get FAILED here with ErrorCodes; handle unexpected errors to allow for some debugging
-                                               if (exit !== PK.Enum.EXIT_FAILED)
-                                                   this.state.errorMessages.push(cockpit.format(_("PackageKit reported error code $0"), exit));
-                                               this.setState({ state: "updateError" });
-                                           }
-                                       },
-
-                                       // not working/being used in at least Fedora
-                                       RequireRestart: (type, packageId) => console.log("update RequireRestart", type, packageId),
-                                   },
-
-                                   notify => {
-                                       if ("AllowCancel" in notify)
-                                           this.setState({ allowCancel: notify.AllowCancel });
-                                   })
-                .fail(ex => {
-                    this.state.errorMessages.push(ex);
-                    this.setState({ state: "updateError" });
+                this.loadUpdates();
+                break;
+            default:
+                this.setState({
+                    applyTransactionProps: {},
+                    applyActions: [],
+                    errorMessages: [],
+                    state: "updateError",
                 });
+                break;
+            }
+        } catch (ex) {
+            this.setState({
+                applyTransactionProps: {},
+                applyActions: [],
+                errorMessages: ex instanceof UpdateError ? ex.messages : [ex.message],
+                state: "updateError",
+            });
+        }
     }
 
-    applyUpdates(securityOnly) {
-        let ids = Object.keys(this.state.updates);
-        if (securityOnly)
-            ids = ids.filter(id => this.state.updates[id].severity === PK.Enum.INFO_SECURITY);
+    /**
+     * @param {SelectedState=} selected
+     */
+    applyUpdates(type, selected) {
+        let updates = [...this.state.updates];
+        if (type === UPDATES.SECURITY)
+            updates = updates.filter(update => update.severity === Severity.CRITICAL);
+        if (type === UPDATES.KPATCHES) {
+            updates = updates.filter(update => isKpatchPackage(update.name));
+        }
+        if (type === UPDATES.SELECTED && selected) {
+            updates = calculateSelected(updates, selected);
+        }
 
-        PK.transaction()
-                .then(transactionPath => {
-                    this.watchUpdates(transactionPath)
-                            .then(() => {
-                                PK.call(transactionPath, PK.transactionInterface, "UpdatePackages", [0, ids])
-                                        .fail(ex => {
-                                            // We get more useful error messages through ErrorCode or "PackageKit has crashed", so only
-                                            // show this if we don't have anything else
-                                            if (this.state.errorMessages.length === 0)
-                                                this.state.errorMessages.push(ex.message);
-                                            this.setState({ state: "updateError" });
-                                        });
-                            });
-                })
-                .catch(ex => {
-                    this.state.errorMessages.push(ex.message);
-                    this.setState({ state: "updateError" });
-                });
+        this.setState({ state: "applying", applyTransactionProps: {}, applyActions: [] });
+
+        this.handleRunningUpdate(
+            this.packageManager.update_packages(updates, {
+                on_package: (status, pkg) => this.setState(prevState =>
+                    ({ applyActions: [...prevState.applyActions, { status, pkg }] })
+                ),
+                on_notify: (notify) => this.setState(prevState =>
+                    ({ applyTransactionProps: { ...prevState.applyTransactionProps, ...notify } })
+                ),
+            })
+        );
     }
 
     renderContent() {
-        let applySecurity, applyAll;
+        let applySecurity;
+        let applyKpatches;
+        let applySelected;
 
         /* On unregistered RHEL systems we need some heuristics: If the "main" OS repos (which provide coreutils) require
          * a subscription, then point this out and don't show available updates, even if there are some auxiliary
@@ -1303,11 +1488,11 @@ class OsUpdates extends React.Component {
             return <EmptyStatePanel
                 title={_("This system is not registered")}
                 headingLevel="h5"
-                titleSize="4xl"
                 paragraph={ _("To get software updates, this system needs to be registered with Red Hat, either using the Red Hat Customer Portal or a local subscription server.") }
                 icon={ExclamationCircleIcon}
                 action={ _("Register…") }
-                onAction={ () => cockpit.jump("/subscriptions", cockpit.transport.host) } />;
+                onAction={ () => cockpit.jump("/subscriptions", cockpit.transport.host) }
+            />;
         }
 
         switch (this.state.state) {
@@ -1328,34 +1513,41 @@ class OsUpdates extends React.Component {
             else
                 return <EmptyStatePanel loading title={ _("Checking software status")}
                                         headingLevel="h5"
-                                        titleSize="4xl"
-                                        paragraph={STATE_HEADINGS[this.state.state]} />;
+                                        paragraph={STATE_HEADINGS[this.state.state]}
+                />;
 
         case "available":
         {
-            const num_updates = Object.keys(this.state.updates).length;
+            const num_updates = this.state.updates.length;
             const num_security_updates = count_security_updates(this.state.updates);
+            const num_kpatches = count_kpatch_updates(this.state.updates);
             const highest_severity = find_highest_severity(this.state.updates);
 
-            applyAll = (
-                <Button id={num_updates == num_security_updates ? "install-security" : "install-all"} variant="primary" onClick={ () => this.applyUpdates(false) }>
-                    { num_updates == num_security_updates
-                        ? _("Install security updates") : _("Install all updates") }
-                </Button>);
+            applySelected = <SelectedButton
+                num_updates={num_updates}
+                securityOnly={num_updates === num_security_updates}
+                onClick={(items) => this.applyUpdates(UPDATES.SELECTED, items)} />;
 
             if (num_security_updates > 0 && num_updates > num_security_updates) {
                 applySecurity = (
-                    <Button id="install-security" variant="secondary" onClick={ () => this.applyUpdates(true) }>
+                    <Button id="install-security" variant="secondary" onClick={ () => this.applyUpdates(UPDATES.SECURITY) }>
                         {_("Install security updates")}
                     </Button>);
             }
 
+            if (num_kpatches > 0) {
+                applyKpatches = (
+                    <Button id="install-kpatches" variant="secondary" onClick={ () => this.applyUpdates(UPDATES.KPATCHES) }>
+                        {_("Install kpatch updates")}
+                    </Button>);
+            }
+
             let text;
-            if (highest_severity == PK.Enum.INFO_SECURITY)
+            if (highest_severity === Severity.CRITICAL)
                 text = _("Security updates available");
-            else if (highest_severity >= PK.Enum.INFO_NORMAL)
+            else if (highest_severity >= Severity.IMPORTANT)
                 text = _("Bug fix updates available");
-            else if (highest_severity >= PK.Enum.INFO_LOW)
+            else if (highest_severity >= Severity.LOW)
                 text = _("Enhancement updates available");
             else
                 text = _("Updates available");
@@ -1370,21 +1562,25 @@ class OsUpdates extends React.Component {
 
             return (
                 <>
-                    <PageSection className="ct-pagesection-mobile">
+                    <PageSection hasBodyWrapper={false}>
                         <Gallery className='ct-cards-grid' hasGutter>
                             <CardsPage handleRefresh={this.handleRefresh}
                                        applySecurity={applySecurity}
-                                       applyAll={applyAll}
+                                       applySelected={applySelected}
+                                       applyKpatches={applyKpatches}
                                        highestSeverity={highest_severity}
                                        onValueChanged={this.onValueChanged}
+                                       backend={this.backend}
+                                       packageManagerName={this.packageManager?.name}
                                        {...this.state} />
                         </Gallery>
                     </PageSection>
                     { this.state.showRestartServicesDialog &&
-                        <RestartServices tracerPackages={this.state.tracerPackages}
+                        <RestartServicesDialog
+                            restartPackages={this.state.restartPackages}
                             close={() => this.setState({ showRestartServicesDialog: false })}
                             state={this.state.state}
-                            callTracer={(state) => this.callTracer(state)}
+                            checkNeedsRestart={this.checkNeedsRestart}
                             onValueChanged={delta => this.setState(delta)}
                             loadUpdates={this.loadUpdates} />
                     }
@@ -1401,47 +1597,54 @@ class OsUpdates extends React.Component {
                 type: "error",
                 title: STATE_HEADINGS[this.state.state],
             });
-
             return (
-                <>
+                <Stack>
                     <EmptyStatePanel title={ STATE_HEADINGS[this.state.state] }
-                                     icon={ ExclamationCircleIcon }
-                                     paragraph={
-                                         <TextContent>
-                                             <Text component={TextVariants.p}>
-                                                 {this.state.errorMessages
-                                                         .filter((m, index) => index == 0 || m != this.state.errorMessages[index - 1])
-                                                         .map(m => <span key={m}>{m}</span>)}
-                                             </Text>
-                                             <Text component={TextVariants.p}>
-                                                 {_("Please reload the page after resolving the issue.")}
-                                             </Text>
-                                         </TextContent>
-                                     }
+                                    icon={ ExclamationCircleIcon }
+                                    paragraph={
+                                        <Content component={ContentVariants.p}>
+                                            {_("Please resolve the issue and reload this page.")}
+                                        </Content>
+                                    }
                     />
-                </>
+                    <CodeBlock className='pf-v6-u-mx-auto error-log'>
+                        <CodeBlockCode>
+                            {this.state.errorMessages
+                                    .filter((m, index) => index === 0 || m !== this.state.errorMessages[index - 1])
+                                    .map(m => <span key={m}>{m}</span>)}
+                        </CodeBlockCode>
+                    </CodeBlock>
+                </Stack>
             );
 
         case "applying":
             page_status.set_own(null);
-            return <ApplyUpdates transaction={this.state.applyTransaction}
-                                 onCancel={ () => PK.call(this.state.applyTransaction, PK.transactionInterface, "Cancel", []) }
-                                 allowCancel={this.state.allowCancel} />;
+            return <ApplyUpdates transactionProps={this.state.applyTransactionProps}
+                                 actions={this.state.applyActions}
+                                 rebootAfter={this.state.rebootAfterSuccess}
+                                 setRebootAfter={ (_event, enabled) => this.setState({ rebootAfterSuccess: enabled }) }
+            />;
 
         case "updateSuccess": {
+            if (this.state.rebootAfterSuccess) {
+                this.setState({ state: "restart" });
+                cockpit.spawn(["shutdown", "--reboot", "now"], { superuser: "require" });
+                return null;
+            }
+
             let warningTitle;
-            if (!this.state.tracerAvailable) {
+            if (!this.state.checkRestartAvailable) {
                 warningTitle = _("Reboot recommended");
             } else {
-                if (this.state.tracerPackages.reboot.length > 0)
+                if (this.state.restartPackages.reboot.length > 0)
                     warningTitle = cockpit.ngettext("A package needs a system reboot for the updates to take effect:",
                                                     "Some packages need a system reboot for the updates to take effect:",
-                                                    this.state.tracerPackages.reboot.length);
-                else if (this.state.tracerPackages.daemons.length > 0)
+                                                    this.state.restartPackages.reboot.length);
+                else if (this.state.restartPackages.daemons.length > 0)
                     warningTitle = cockpit.ngettext("A service needs to be restarted for the updates to take effect:",
                                                     "Some services need to be restarted for the updates to take effect:",
-                                                    this.state.tracerPackages.daemons.length);
-                else if (this.state.tracerPackages.manual.length > 0)
+                                                    this.state.restartPackages.daemons.length);
+                else if (this.state.restartPackages.manual.length > 0)
                     warningTitle = _("Some software needs to be restarted manually");
             }
 
@@ -1457,31 +1660,32 @@ class OsUpdates extends React.Component {
                     <UpdateSuccess onIgnore={this.loadUpdates}
                         openServiceRestartDialog={() => this.setState({ showRestartServicesDialog: true })}
                         openRebootDialog={() => this.setState({ showRebootSystemDialog: true })}
-                        restart={this.state.tracerPackages.daemons}
-                        manual={this.state.tracerPackages.manual}
-                        reboot={this.state.tracerPackages.reboot}
-                        tracerAvailable={this.state.tracerAvailable}
+                        restart={this.state.restartPackages.daemons}
+                        manual={this.state.restartPackages.manual}
+                        reboot={this.state.restartPackages.reboot}
+                        checkRestartAvailable={this.state.checkRestartAvailable}
                         history={this.state.history} />
                     { this.state.showRebootSystemDialog &&
                         <ShutdownModal onClose={() => this.setState({ showRebootSystemDialog: false })} />
                     }
                     { this.state.showRestartServicesDialog &&
-                        <RestartServices tracerPackages={this.state.tracerPackages}
+                        <RestartServicesDialog restartPackages={this.state.restartPackages}
                             close={() => this.setState({ showRestartServicesDialog: false })}
                             state={this.state.state}
-                            callTracer={(state) => this.callTracer(state)}
+                            checkNeedsRestart={this.checkNeedsRestart}
                             onValueChanged={delta => this.setState(delta)}
                             loadUpdates={this.loadUpdates} />
                     }
-                </>);
+                </>
+            );
         }
 
         case "restart":
             page_status.set_own(null);
             return <EmptyStatePanel loading title={ _("Restarting") }
                                     headingLevel="h5"
-                                    titleSize="4xl"
-                                    paragraph={ _("Your server will close the connection soon. You can reconnect after it has restarted.") } />;
+                                    paragraph={ _("Your server will close the connection soon. You can reconnect after it has restarted.") }
+            />;
 
         case "uptodate":
         {
@@ -1494,24 +1698,22 @@ class OsUpdates extends React.Component {
             });
 
             return (
-                <>
-                    <PageSection className="ct-pagesection-mobile">
-                        <Gallery className='ct-cards-grid' hasGutter>
-                            <CardsPage onValueChanged={this.onValueChanged} handleRefresh={this.handleRefresh} {...this.state} />
-                        </Gallery>
-                        { this.state.showRestartServicesDialog &&
-                            <RestartServices tracerPackages={this.state.tracerPackages}
-                                close={() => this.setState({ showRestartServicesDialog: false })}
-                                state={this.state.state}
-                                callTracer={(state) => this.callTracer(state)}
-                                onValueChanged={delta => this.setState(delta)}
-                                loadUpdates={this.loadUpdates} />
-                        }
-                        { this.state.showRebootSystemDialog &&
-                            <ShutdownModal onClose={() => this.setState({ showRebootSystemDialog: false })} />
-                        }
-                    </PageSection>
-                </>
+                <PageSection hasBodyWrapper={false}>
+                    <Gallery className='ct-cards-grid' hasGutter>
+                        <CardsPage onValueChanged={this.onValueChanged} handleRefresh={this.handleRefresh} backend={this.backend} packageManagerName={this.packageManager?.name} {...this.state} />
+                    </Gallery>
+                    { this.state.showRestartServicesDialog &&
+                    <RestartServicesDialog restartPackages={this.state.restartPackages}
+                                     close={() => this.setState({ showRestartServicesDialog: false })}
+                                     state={this.state.state}
+                                     checkNeedsRestart={this.checkNeedsRestart}
+                                     onValueChanged={delta => this.setState(delta)}
+                                     loadUpdates={this.loadUpdates} />
+                    }
+                    { this.state.showRebootSystemDialog &&
+                    <ShutdownModal onClose={() => this.setState({ showRebootSystemDialog: false })} />
+                    }
+                </PageSection>
             );
         }
 
@@ -1523,7 +1725,7 @@ class OsUpdates extends React.Component {
 
     handleRefresh() {
         this.setState({ state: "refreshing", loadPercent: null });
-        PK.cancellableTransaction("RefreshCache", [true], data => this.setState({ loadPercent: data.percentage }))
+        this.packageManager.refresh(true, data => this.setState({ loadPercent: data.percentage }))
                 .then(() => {
                     if (this._mounted === false)
                         return;
@@ -1537,18 +1739,35 @@ class OsUpdates extends React.Component {
     render() {
         let content = this.renderContent();
         if (!["available", "uptodate"].includes(this.state.state))
-            content = <PageSection variant={PageSectionVariants.light} className="ct-pagesection-mobile">{content}</PageSection>;
+            content = <PageSection hasBodyWrapper={false}>{content}</PageSection>;
 
         return (
-            <Page>
-                {content}
-            </Page>
+            <WithDialogs>
+                <Page className="pf-m-no-sidebar">
+                    {content}
+                </Page>
+            </WithDialogs>
         );
     }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-    document.title = cockpit.gettext(document.title);
+document.addEventListener("DOMContentLoaded", async () => {
     init();
-    ReactDOM.render(<OsUpdates />, document.getElementById("app"));
+
+    try {
+        await cockpit.init();
+    } catch (exp) {
+        /* Remove this when every beiboot scenario has Cockpit 336 */
+        if (exp.problem === 'not-supported') {
+            const os_release = await read_os_release();
+            cockpit.info.os_release = os_release;
+        }
+    }
+
+    const root = createRoot(document.getElementById('app'));
+    root.render(
+        <SelectedStore>
+            <OsUpdates />
+        </SelectedStore>
+    );
 });

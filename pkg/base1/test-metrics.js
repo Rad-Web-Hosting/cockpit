@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 import QUnit from "qunit-tests";
 
@@ -60,13 +61,13 @@ function MockPeer() {
         const channel = this;
 
         function Transport() {
-            this.close = function(problem) { console.assert(arguments.length == 1) };
+            this.close = function(problem) { console.assert(arguments.length === 1) };
         }
 
         this.transport = new Transport();
 
         this.send = function(payload) {
-            console.assert(arguments.length == 1);
+            console.assert(arguments.length === 1);
             console.assert(this.valid);
             peer.dispatchEvent("recv", channel, payload);
         };
@@ -100,11 +101,21 @@ function MockSink(expected, callback) {
             self.samples[beg + i] = items[i];
     }
 
-    self.series = { input: input };
+    self.series = { input };
     return self;
 }
 
-QUnit.test("non-instanced decompression", function (assert) {
+let old_channel;
+QUnit.module("Mock tests", {
+    beforeEach: () => {
+        old_channel = cockpit.channel;
+    },
+    afterEach: () => {
+        cockpit.channel = old_channel;
+    }
+});
+
+QUnit.test("non-instanced decompression", assert => {
     assert.expect(1);
 
     const peer = new MockPeer();
@@ -118,13 +129,68 @@ QUnit.test("non-instanced decompression", function (assert) {
 
     metrics.follow();
     peer.send_json({
-        timestamp: 0, now: 0, interval: 1000,
+        timestamp: 0,
+        now: 0,
+        interval: 1000,
         metrics: [{ name: "m1" }]
     });
     peer.send_json([[10]]);
     peer.send_json([[]]);
 
     assert.deepEqual(sink.samples, [[10], [10]], "got correct samples");
+});
+
+QUnit.test("interval validation", assert => {
+    assert.expect(2);
+    const done = assert.async();
+    const metrics_channel = cockpit.channel({
+        payload: "metrics1",
+        source: "internal",
+        interval: -1,
+    });
+
+    metrics_channel.addEventListener("close", (_, error) => {
+        assert.equal(error.problem, "protocol-error");
+        assert.equal(error.message, 'invalid "interval" value: -1');
+        done();
+    });
+});
+
+QUnit.test("metrics validation", assert => {
+    assert.expect(2);
+    const done = assert.async();
+    const metrics_channel = cockpit.channel({
+        payload: "metrics1",
+        source: "internal",
+        interval: 1000,
+        metrics: {
+            foo: 1
+        }
+    });
+
+    metrics_channel.addEventListener("close", (_, error) => {
+        assert.equal(error.problem, "protocol-error");
+        assert.equal(error.message, 'invalid "metrics" option was specified (not an array)');
+        done();
+    });
+});
+
+QUnit.test("metrics object validation", assert => {
+    assert.expect(1);
+    const done = assert.async();
+    const metrics_channel = cockpit.channel({
+        payload: "metrics1",
+        source: "internal",
+        interval: 1000,
+        metrics: [
+            { name: "nonexistent", derive: "rate" },
+        ]
+    });
+
+    metrics_channel.addEventListener("close", (_, error) => {
+        assert.equal(error.problem, "not-supported");
+        done();
+    });
 });
 
 QUnit.start();

@@ -1,10 +1,10 @@
 #!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
 set -eu
 
-# prefix= is set because the default @sysconfdir@ contains "${prefix}"
+# shellcheck disable=SC2034 # prefix= is set because the default @sysconfdir@ contains "${prefix}"
 prefix="@prefix@"
-COCKPIT_GROUP="@COCKPIT_GROUP@"
 COCKPIT_CONFIG="@sysconfdir@/cockpit"
 COCKPIT_WS_CERTS_D="${COCKPIT_CONFIG}/ws-certs.d"
 COCKPIT_RUNTIME_DIR="/run/cockpit"
@@ -15,28 +15,27 @@ install_cert() {
 
     # The certificate should be world-readable
     chmod a+r "${destination}"
+
+    # Force flush to disk for embedded devices
+    sync "${destination}"
 }
 
 install_key() {
     local destination="${COCKPIT_WS_CERTS_D}/$1"
     mv -Z "$1" "${destination}"
 
-    # If COCKPIT_GROUP is set, then make sure the key is readable by that group too
-    if [ -n "${COCKPIT_GROUP}" ]; then
-        chown root:"${COCKPIT_GROUP}" "${destination}"
-        chmod g+r "${destination}"
-    fi
+    # Force flush to disk for embedded devices
+    sync "${destination}"
 }
 
 selfsign_sscg() {
     sscg --quiet \
         --lifetime "${DAYS}" \
-        --key-strength 2048 \
         --cert-key-file "${KEYFILE}" \
         --cert-file "${CERTFILE}" \
         --ca-file "${CA_FILE}" \
         --hostname "${HOSTNAME}" \
-        --organization "${MACHINE_ID}" \
+        --organization "${MACHINE_ID:-unspecified}" \
         --subject-alt-name localhost \
         --subject-alt-name IP:127.0.0.1/255.255.255.255
 }
@@ -44,36 +43,37 @@ selfsign_sscg() {
 selfsign_openssl() {
     openssl req -x509 \
         -days "${DAYS}" \
-        -newkey rsa:2048 \
+        -newkey rsa \
         -keyout "${KEYFILE}" \
         -keyform PEM \
         -nodes \
         -out "${CERTFILE}" \
         -outform PEM \
         -subj "${MACHINE_ID:+/O=${MACHINE_ID}}/CN=${HOSTNAME}" \
-        -config - \
-        -extensions v3_req << EOF
-    [ req ]
-    req_extensions = v3_req
-    extensions = v3_req
-    distinguished_name = req_distinguished_name
-    [ req_distinguished_name ]
-    [ v3_req ]
-    subjectAltName=IP:127.0.0.1,DNS:localhost
-    basicConstraints = critical, CA:TRUE
-    keyUsage = critical, digitalSignature,cRLSign,keyCertSign,keyEncipherment,keyAgreement
-    extendedKeyUsage = serverAuth
-EOF
+        -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+        -addext "basicConstraints = critical,CA:TRUE" \
+        -addext "keyUsage = critical,digitalSignature,cRLSign,keyCertSign,keyEncipherment,keyAgreement" \
+        -addext "extendedKeyUsage = serverAuth"
 }
 
 cmd_selfsign() {
     # Common variables used by both methods
     local MACHINE_ID
-    MACHINE_ID="$(tr -d -c '[:xdigit:]' < /etc/machine-id)"
+    if [ -e /etc/machine-id ]; then
+        MACHINE_ID="$(tr -d -c '[:xdigit:]' < /etc/machine-id)"
+    fi
     local HOSTNAME="${HOSTNAME:-$(hostname)}"
     local CERTFILE="0-self-signed.cert"
     local KEYFILE="0-self-signed.key"
     local CA_FILE="0-self-signed-ca.pem"
+
+    # do not stomp over a partial key -- the admin tried to do something wrong
+    if [ -e "${COCKPIT_WS_CERTS_D}/${KEYFILE}" ] && [ ! -e "${COCKPIT_WS_CERTS_D}/${CERTFILE}" ]; then
+        echo "Error: Found $KEYFILE but no $CERTFILE. Please remove the key file first." >&2
+        exit 1
+    fi
+
+    mkdir -pZ "$COCKPIT_WS_CERTS_D"
 
     # We renew certificates up to 30 days before expiry, so give ourselves a
     # year, plus 30 days.  The maximum is variously mentioned to be 397 or 398.
@@ -109,7 +109,8 @@ cmd_ipa_request() {
         ipa-getkeytab -p "HTTP/${HOST}" -k "${KEYTAB}"
 
     # request the certificate and put it into our certificate directory, so that auto-refresh works
-    ipa-getcert request -f "${COCKPIT_WS_CERTS_D}/10-ipa.cert" -k "${COCKPIT_WS_CERTS_D}/10-ipa.key" -K "HTTP/${HOST}" -m 640 -o root:${COCKPIT_GROUP:-root} -M 644 -w -v
+    mkdir -pZ "$COCKPIT_WS_CERTS_D"
+    ipa-getcert request -f "${COCKPIT_WS_CERTS_D}/10-ipa.cert" -k "${COCKPIT_WS_CERTS_D}/10-ipa.key" -K "HTTP/${HOST}" -m 640 -o root:root -M 644 -w -v
 }
 
 cmd_ipa_cleanup() {
@@ -119,9 +120,11 @@ cmd_ipa_cleanup() {
     fi
 
     # clean up certificate; support both "copy" and "direct" modes from cmd_ipa_request()
-    rm "${COCKPIT_WS_CERTS_D}/10-ipa.cert" "${COCKPIT_WS_CERTS_D}/10-ipa.key"
-    ipa-getcert stop-tracking -f "${COCKPIT_WS_CERTS_D}/10-ipa.cert" -k "${COCKPIT_WS_CERTS_D}/10-ipa.key" || \
-        ipa-getcert stop-tracking -f /run/cockpit/certificate-helper/10-ipa.cert -k /run/cockpit/certificate-helper/10-ipa.key
+    if [ -e "${COCKPIT_WS_CERTS_D}/10-ipa.key" ]; then
+        rm "${COCKPIT_WS_CERTS_D}/10-ipa.cert" "${COCKPIT_WS_CERTS_D}/10-ipa.key"
+        ipa-getcert stop-tracking -f "${COCKPIT_WS_CERTS_D}/10-ipa.cert" -k "${COCKPIT_WS_CERTS_D}/10-ipa.key" || \
+            ipa-getcert stop-tracking -f /run/cockpit/certificate-helper/10-ipa.cert -k /run/cockpit/certificate-helper/10-ipa.key
+    fi
 }
 
 cmd_ipa() {

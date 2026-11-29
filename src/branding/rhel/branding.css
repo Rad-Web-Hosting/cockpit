@@ -1,36 +1,22 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Red Hat Branding */
 
 :root {
-    --ct-color-host-accent: #cc0000 !important;
-}
-
-body.login-pf {
-    background: url("bg-plain.jpg") no-repeat 50% 0;
-    background-size: cover;
-    background-color: #101010;
+    --ct-color-host-accent: #c00 !important;
 }
 
 #badge {
-    width: 225px;
-    height: 80px;
+    inline-size: 225px;
+    block-size: 80px;
     background-image: url("logo.png");
     background-size: contain;
     background-repeat: no-repeat;
 }
 
-#brand {
-    font-size: 18pt;
-    text-transform: uppercase;
+.pf-v6-theme-dark #badge {
+    background-image: url("logo-dark.png");
 }
 
-#brand:before {
-    content: "${NAME}";
-}
-
-#index-brand {
-    font-weight: bold;
-}
-
-#index-brand:before {
+#brand::before {
     content: "${NAME}";
 }

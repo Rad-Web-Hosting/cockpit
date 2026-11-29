@@ -1,27 +1,15 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2017 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from "cockpit";
 import React from "react";
 
-import { Badge, Button, Card, CardHeader, CardActions, CardTitle, CardBody } from '@patternfly/react-core';
-import { ExclamationTriangleIcon, TimesCircleIcon } from '@patternfly/react-icons';
+import { Badge } from "@patternfly/react-core/dist/esm/components/Badge/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { Card, CardBody, CardHeader, CardTitle } from '@patternfly/react-core/dist/esm/components/Card/index.js';
+import { ExclamationTriangleIcon } from '@patternfly/react-icons';
 
 import { journal } from "journal";
 import "journal.css";
@@ -53,37 +41,29 @@ export class JournalOutput {
         }
 
         // only consider enter button for keyboard events
-        if (ev.type === 'keypress' && ev.key !== "Enter")
+        if (ev.type === 'KeyDown' && ev.key !== "Enter")
             return;
 
         cockpit.jump("system/logs#/" + cursor + "?parent_options=" + JSON.stringify(this.search_options));
     }
 
     render_line(ident, prio, message, count, time, entry) {
-        let problem = false;
         let warning = false;
 
-        if (ident === 'abrt-notification') {
-            problem = true;
-            ident = entry.PROBLEM_BINARY;
-        } else if (prio < 4) {
+        if (prio < 4) {
             warning = true;
         }
 
         const full_content = [time, message, ident].join("\n");
 
         return (
-            <div className="cockpit-logline" role="row" tabIndex="0" key={entry.__CURSOR}
+            <div className="cockpit-logline" role="row" tabIndex={0} key={entry.__CURSOR}
                 data-cursor={entry.__CURSOR}
                 onClick={ev => this.onEvent(ev, entry.__CURSOR, full_content)}
-                onKeyPress={ev => this.onEvent(ev, entry.__CURSOR, full_content)}>
+                onKeyDown={ev => this.onEvent(ev, entry.__CURSOR, full_content)}>
                 <div className="cockpit-log-warning" role="cell">
                     { warning
-                        ? <ExclamationTriangleIcon className="ct-icon-exclamation-triangle" size="sm" />
-                        : null
-                    }
-                    { problem
-                        ? <TimesCircleIcon className="ct-icon-times-circle" size="sm" />
+                        ? <ExclamationTriangleIcon className="ct-icon-exclamation-triangle" />
                         : null
                     }
                 </div>
@@ -93,7 +73,7 @@ export class JournalOutput {
                     count > 1
                         ? <div className="cockpit-log-service-container" role="cell">
                             <div className="cockpit-log-service-reduced">{ident}</div>
-                            <Badge isRead key={count}>{count}</Badge>
+                            <Badge screenReaderText={_("Occurrences")} isRead key={count}>{count}</Badge>
                         </div>
                         : <div className="cockpit-log-service" role="cell">{ident}</div>
                 }
@@ -164,11 +144,12 @@ export class LogsPanel extends React.Component {
     }
 
     render() {
+        const actions = (this.state.logs.length > 0 && this.props.goto_url) && <Button variant="secondary" onClick={e => cockpit.jump(this.props.goto_url)}>{_("View all logs")}</Button>;
+
         return (
-            <Card className="cockpit-log-panel">
-                <CardHeader>
+            <Card isPlain className="cockpit-log-panel">
+                <CardHeader actions={{ actions }}>
                     <CardTitle>{this.props.title}</CardTitle>
-                    { (this.state.logs.length > 0 && this.props.goto_url) && <CardActions><Button variant="secondary" onClick={e => cockpit.jump(this.props.goto_url)}>{_("View all logs")}</Button></CardActions>}
                 </CardHeader>
                 <CardBody className={(!this.state.logs.length && this.props.emptyMessage.length) ? "empty-message" : "contains-list"}>
                     { this.state.logs.length ? this.state.logs : this.props.emptyMessage }

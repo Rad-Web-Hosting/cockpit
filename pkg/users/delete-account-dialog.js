@@ -1,25 +1,11 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2020 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from 'cockpit';
 import React from 'react';
-import { Checkbox } from '@patternfly/react-core';
+import { Checkbox } from "@patternfly/react-core/dist/esm/components/Checkbox/index.js";
 
 import { show_modal_dialog } from "cockpit-components-dialog.jsx";
 
@@ -31,7 +17,7 @@ function DeleteAccountDialogBody({ state, change }) {
     return (
         <Checkbox id="account-confirm-delete-files"
                   label={_("Delete files")}
-                  isChecked={delete_files} onChange={checked => change("delete_files", checked)} />
+                  isChecked={delete_files} onChange={(_event, checked) => change("delete_files", checked)} />
     );
 }
 

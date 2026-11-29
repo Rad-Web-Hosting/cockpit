@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
 
-import '../lib/patternfly/patternfly-4-cockpit.scss';
+import '../lib/patternfly/patternfly-6-cockpit.scss';
 
 document.addEventListener("DOMContentLoaded", () => {
     const proxy = cockpit.dbus(null, { bus: "internal" }).proxy("cockpit.Packages", "/packages");
@@ -14,7 +15,7 @@ document.addEventListener("DOMContentLoaded", () => {
             for (const p in new_m) {
                 if (!manifests[p])
                     console.log("ADD", p);
-                else if (manifests[p].checksum != new_m[p].checksum)
+                else if (manifests[p].checksum !== new_m[p].checksum)
                     console.log("CHG", p);
             }
             for (const p in manifests) {

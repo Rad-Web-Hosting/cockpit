@@ -1,23 +1,9 @@
-#system_information_ssh_keys .list-group-item {
-    cursor: auto;
-}
-
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 #system_information_hostname_text + span {
-    font: inherit;
-    margin-left: 0.5em;
+  font: inherit;
+  margin-inline-start: 0.5em;
 }
 
-#systime-date-input {
-    width: 10em;
-    margin-right: 0.5em;
-}
-
-#systime-time-hours,
-#systime-time-minutes {
-    display: inline;
-    width: 3em;
-}
-
-.system-configuration .pf-c-button.pf-m-link:disabled {
-    color: inherit;
+.system-configuration .pf-v6-c-button.pf-m-link:disabled {
+  color: inherit;
 }

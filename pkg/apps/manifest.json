@@ -1,8 +1,9 @@
 {
-    "requires": {
-	"cockpit": "122"
-    },
-
+    "conditions": [
+        {"path-exists": "/usr/bin/cockpit-bridge"},
+        {"any": [{"path-exists": "/lib/systemd/system/packagekit.service"}, {"path-exists": "/lib/systemd/system/dnf5daemon-server.service"}]},
+        {"path-not-exists": "/sysroot/ostree"}
+    ],
     "tools": {
         "index": {
             "label": "Applications",
@@ -14,14 +15,13 @@
         }
     },
 
-    "content-security-policy": "img-src *",
-
     "config": {
         "appstream_config_packages": {
-            "debian": ["appstream"], "ubuntu": ["appstream"]
+            "debian": ["appstream"]
         },
         "appstream_data_packages": {
-            "fedora": ["appstream-data"], "rhel": ["appstream-data"]
+            "fedora": ["appstream-data"],
+            "arch": ["archlinux-appstream-data"]
         }
     }
 }

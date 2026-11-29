@@ -1,10 +1,9 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 archbrandingdir = $(datadir)/cockpit/branding/arch
 
-archbranding_DATA = \
+dist_archbranding_DATA = \
 	src/branding/arch/branding.css \
 	$(NULL)
-
-EXTRA_DIST += $(archbranding_DATA)
 
 install-data-hook::
 	ln -sTfr $(DESTDIR)/usr/share/pixmaps/archlinux-logo.png $(DESTDIR)$(archbrandingdir)/logo.png

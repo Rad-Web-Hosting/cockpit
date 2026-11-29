@@ -1,13 +1,17 @@
 #!/bin/sh
 
+# shellcheck disable=SC3043         # local is not POSIX, but every shell has it
+# shellcheck disable=SC3013,SC3045  # ditto for test {-nt,-t}
+
 GITHUB_REPO='node-cache'
 SUBDIR='node_modules'
 
 V="${V-0}" # default to friendly messages
 
 set -eu
-cd "$(realpath -m "$0"/../..)"
-. tools/git-utils.sh
+cd "${0%/*}/.."
+# shellcheck source-path=SCRIPTDIR/..
+. test/common/git-utils.sh
 
 cmd_remove() {
     # if we did this for ourselves the rm is enough, but it might be the case
@@ -21,6 +25,12 @@ cmd_remove() {
 
 cmd_checkout() {
     # we default to check out the node_modules corresponding to the gitlink in the index
+    local force=""
+    if [ "${1-}" = "--force" ]; then
+        force="1"
+        shift
+    fi
+
     local sha="${1-$(get_index_gitlink node_modules)}"
 
     # fetch by sha to prevent us from downloading something we don't want
@@ -28,7 +38,7 @@ cmd_checkout() {
 
     # verify that our package.json is equal to the one the cached node_modules
     # was created with, unless --force is given
-    if [ "${1-}" != "--force" ]; then
+    if [ -z "$force" ]; then
         if ! cmp_from_cache "${sha}" '.package.json' 'package.json'; then
             cat >&2 <<EOF
 
@@ -39,7 +49,7 @@ Options:
 
     - tools/node-modules checkout --force     # disable this check
 
-    - tools/node-modules rebuild              # npm install with our package.json
+    - tools/node-modules install              # npm install with our package.json
 
 $0: *** aborting
 
@@ -56,33 +66,118 @@ EOF
     clone_from_cache "${sha}"
 }
 
-cmd_rebuild() {
-    for file in npm-shrinkwrap.json package-lock.json yarn.lock; do
-        if [ -e "${file}" ]; then
-            echo "Please delete ${file} from $(pwd) and start again"
-            exit 1
-        fi
-    done
+cmd_install() {
+    test -e bots || test/common/make-bots
 
-    cmd_remove
-
-    npm install
-
-    # try to keep this vaguely in sync with what .github/workflows/node_modules-* do
-    cp package.json node_modules/.package.json
-    cp package-lock.json node_modules/.package-lock.json
-    echo /.cache > node_modules/.gitignore
-
-    git -C node_modules init -b main
-    git -C node_modules add .
-    git -C node_modules -c gc.autoDetach=false commit -a -m "$(sha256sum package.json)"
+    # We first read the result directly into the cache, then we unpack it.
+    tree="$(bots/npm download < package.json | tar_to_cache)"
+    commit="$(sha256sum package.json | git_cache commit-tree "${tree}")"
+    git_cache tag "sha-${commit}" "${commit}" "--no-sign"
+    cmd_checkout "${commit}"
 
     cat <<EOF
 Next steps:
 
   - git add node_modules && git commit
+  - tools/node-modules push
 
 EOF
+}
+
+cmd_push() {
+    # push via the cache: the shared history with the remote helps to thin out the pack we send
+    tag="sha-$(git -C node_modules rev-parse HEAD)"
+    message PUSH "${GITHUB_REPO} ${tag}"
+    git_cache push "${SSH_REMOTE}" "${tag}"
+}
+
+cmd_verify() {
+    test -e bots || test/common/make-bots
+
+    # Verifies that the package.json and node_modules of the given commit match.
+    commit="$(git rev-parse "$1:node_modules")"
+    fetch_sha_to_cache "${commit}"
+
+    committed_tree="$(git_cache rev-parse "${commit}^{tree}")"
+    expected_tree="$(git cat-file blob "$1:package.json" | bots/npm download | tar_to_cache)"
+
+    if [ "${committed_tree}" != "${expected_tree}" ]; then
+        exec >&2
+        printf "\nCommit %s package.json and node_modules aren't in sync!\n\n" "$1"
+        git --no-pager show --stat "$1"
+
+        printf "\nThe above commit refers to the following node_modules commit:\n\n"
+        git_cache --no-pager show --no-patch "${commit}"
+
+        printf "\nOur attempt to recreate that commit differs as follows:\n\n"
+        git_cache --no-pager diff --stat "${commit}" "${expected_tree}" --
+        git_cache --no-pager diff "${commit}" "${expected_tree}" -- .package-lock.json
+        exit 1
+    fi
+}
+
+cmd_runtime_tar() {
+    if [ -z "${1:-}" ]; then
+        echo "Usage: $0 runtime-tar <tarball-path>" >&2
+        exit 1
+    fi
+    if [ ! -e node_modules/.package-lock.json ]; then
+        echo "Error: This requires a checked out node_modules, run 'tools/node-modules checkout' first" >&2
+        exit 1
+    fi
+    local tar_path="$1"
+
+    # Verify lockfile version
+    local lockfile_version
+    lockfile_version="$(jq -r '.lockfileVersion' node_modules/.package-lock.json)"
+    if [ "$lockfile_version" != "3" ]; then
+        echo "Error: this code is only certified for lockfileVersion 3, got $lockfile_version" >&2
+        exit 1
+    fi
+
+    # Collect runtime packages using jq, excluding:
+    #  - devDependencies
+    #  - esbuild (arch dependent, must use distribution packages)
+    #  - unnecessary binary packages (use JavaScript sass, don't need watcher)
+    local runtime_pkgs
+    runtime_pkgs="$(jq -r '
+        .packages | to_entries[] |
+        select(.value.dev != true) |
+        .key |
+        select(test(".*/@?esbuild(/|$)") | not) |
+        select(test("watcher-linux|sass-embedded") | not)
+    ' node_modules/.package-lock.json | while read -r pkg; do
+        # Only include if exists and is not empty
+        [ -n "$(ls -A "$pkg" 2>/dev/null)" ] && echo "$pkg"
+    done)"
+
+    # Validate that we only have architecture independent files
+    # special-case node_modules/iconv-lite/encodings/sbcs-data-generated.js, it's JS with binary strings in it
+    # and resolve/test/resolver/cup.coffee which is a single-byte test file
+    # Ubuntu 24.04's file (or at least not that in the GitHub actions runner) does not detect *.woff2 file type properly
+    # markdown-to-jsx's js/cjs is so minified it gets recognized as "data", not JavaScript.
+    for pkg in $runtime_pkgs; do
+        if find "$pkg" -type f -not -path '*/markdown-to-jsx/dist/*.js' -not -path '*/markdown-to-jsx/dist/*.cjs' -print0 |
+           xargs -0 file --mime |
+           grep -Ev \
+               -e 'text/' \
+               -e 'inode/x-empty' \
+               -e 'application/(javascript|json)' \
+               -e 'font/' \
+               -e 'image/' \
+               -e 'sbcs-data-generated.js' \
+               -e 'cup.coffee' \
+               -e '\.woff'; then
+            echo "Error: package '$pkg' contains architecture dependent files, cannot include in runtime tarball" >&2
+            exit 1
+        fi
+    done
+
+    # Create tarball
+    {
+        echo "node_modules/.package-lock.json"
+        echo "$runtime_pkgs"
+    } | tar --format=ustar --sort=name --owner=root:0 --group=root:0 --xz -cf "$tar_path" -C . -T -
 }
 
 # called from Makefile.am
@@ -90,8 +185,7 @@ cmd_make_package_lock_json() {
     # Run from make to ensure package-lock.json is up to date
 
     # package-lock.json is used as the stamp file for all things that use
-    # node_modules (mostly webpack), so this is the main bit of glue that
-    # drives the entire process
+    # node_modules, so this is the main bit of glue that drives the entire process
 
     # We try our best not to touch package-lock.json unless it actually changes
 
@@ -109,7 +203,8 @@ cmd_make_package_lock_json() {
 
     # Otherwise, our main goal is to ensure that the node_modules from
     # the index is the one that we actually have.
-    local sha="$(get_index_gitlink node_modules)"
+    local sha
+    sha="$(get_index_gitlink node_modules)"
     if [ ! -e node_modules/.git ]; then
         # nothing there yet...
         cmd_checkout
@@ -125,7 +220,7 @@ cmd_make_package_lock_json() {
 *** package.json is out of sync with node_modules
 *** If you modified package.json, please run:
 ***
-***    tools/node-modules rebuild
+***    tools/node-modules install
 ***
 *** and add the result to the index.
 EOF
@@ -146,20 +241,22 @@ EOF
 }
 
 main() {
-    local cmd="${1-}"
-
-    if [ -z "${cmd}" ]; then
+    if [ $# = 0 ]; then
         # don't list the "private" ones
-        echo 'This command requires a subcommand: remove checkout rebuild'
+        echo 'This command requires a subcommand: remove checkout install push verify runtime-tar'
         exit 1
-    elif ! type -t "cmd_${cmd}" | grep -q function; then
-        echo "Unknown subcommand ${cmd}"
+    fi
+
+    local fname
+    fname="$(printf 'cmd_%s' "$1" | tr '-' '_')"
+    if ! type -t "${fname}" | grep -q function; then
+        echo "Unknown subcommand '$1'"
         exit 1
     fi
 
     shift
     [ -n "${quiet}" ] || set -x
-    "cmd_$cmd" "$@"
+    "${fname}" "$@"
 }
 
 main "$@"

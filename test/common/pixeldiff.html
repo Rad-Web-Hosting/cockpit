@@ -5,28 +5,13 @@
         <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
         <style>
 /*
-MIT License
+SPDX-License-Identifier: MIT
 
 Copyright (c) 2018 Diamant Haxhimusa
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 */
+.pixelcompare-wrapper {
+  background: red;
+}
 .pixelcompare-wrapper.pixelcompare-horizontal {
   height: 100% !important;
 }
@@ -38,7 +23,6 @@ SOFTWARE.
   z-index: 30;
 }
 img.pixelcompare-before, img.pixelcompare-after {
-  height: 100%;
   object-fit: cover;
   -webkit-user-select: none;
   -khtml-user-select: none;
@@ -216,7 +200,7 @@ img.pixelcompare-before, img.pixelcompare-after {
   background: none;
   position: absolute;
   z-index: 999;
-  border-right: 1px dashed rgba(255, 255, 255, 0.5);
+  border-right: 1px dashed rgba(0, 0, 0, 0.5);
 }
 
 .pixelcompare-horizontal .pixelcompare-handle:after {
@@ -227,7 +211,7 @@ img.pixelcompare-before, img.pixelcompare-after {
   background: none;
   position: absolute;
   z-index: 999;
-  border-right: 1px dashed rgba(255, 255, 255, 0.5);
+  border-right: 1px dashed rgba(0, 0, 0, 0.5);
 }
 
 
@@ -238,7 +222,7 @@ img.pixelcompare-before, img.pixelcompare-after {
   background: none;
   position: absolute;
   z-index: 999;
-  border-top: 1px dashed rgba(255, 255, 255, 0.5);
+  border-top: 1px dashed rgba(0, 0, 0, 0.5);
   right: 50%;
   margin-right: 33px;
 }
@@ -249,7 +233,7 @@ img.pixelcompare-before, img.pixelcompare-after {
   background: none;
   position: absolute;
   z-index: 999;
-  border-top: 1px dashed rgba(255, 255, 255, 0.5);
+  border-top: 1px dashed rgba(0, 0, 0, 0.5);
   left: 50%;
   margin-left: 33px;
 }
@@ -285,28 +269,9 @@ img.pixelcompare-before, img.pixelcompare-after {
  * Javascript image comparison
  * @author diamanthaxhimusa@gmail.com
 
-MIT License
+SPDX-License-Identifier: MIT
 
 Copyright (c) 2018 Diamant Haxhimusa
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
  */
 window.setup_pixelcompare = function() {
   var _extend = function(defaults, options) {
@@ -410,13 +375,11 @@ window.setup_pixelcompare = function() {
     var afterImg = container.querySelectorAll("img")[1];
     afterImg.draggable = false;
 
-    var bounding_rect = beforeImg.getBoundingClientRect();
-
     _addClass(container, "pixelcompare-container");
     _addClass(beforeImg, "pixelcompare-before");
     _addClass(afterImg, "pixelcompare-after");
 
-    var slider = null
+    var slider = null;
     if(options.showSlider) {
       slider = _createSlider(beforeDirection, afterDirection);
       container.appendChild(slider);
@@ -564,7 +527,7 @@ window.setup_pixelcompare = function() {
         </script>
         <script>
 document.addEventListener("DOMContentLoaded", () => {
-    const base = window.location.hash.replace("#", "");
+    const base = window.location.hash.replace(/[^\w-]/g, "");
     document.getElementById("key").textContent = base;
 
     const e_new = document.getElementById("new");
@@ -573,33 +536,41 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const img_now = document.createElement("img");
     img_now.setAttribute("src", base + "-pixels.png");
-    img_now.setAttribute("width", "100%");
 
     const img_ref = document.createElement("img");
     img_ref.setAttribute("src", base + "-reference.png");
-    img_ref.setAttribute("width", "100%");
 
     const img_delta = document.createElement("img");
     img_delta.setAttribute("src", base + "-delta.png");
-    img_delta.setAttribute("width", "100%");
 
-    img_now.addEventListener("load", () => {
-        const diff = document.getElementById("diff");
-        diff.style.width = img_now.naturalWidth + "px";
-        diff.style.height = img_now.naturalHeight + "px";
-        const ecompare = document.createElement("div");
-        ecompare.classList.add("pixelcompare");
-        ecompare.setAttribute("data-pixelcompare", "");
-        ecompare.appendChild(img_now);
-        ecompare.appendChild(img_ref);
-        diff.appendChild(ecompare);
-        window.setup_pixelcompare();
+    let loaded = { };
 
-        const delta = document.getElementById("delta");
-        delta.style.width = img_now.naturalWidth + "px";
-        delta.style.height = img_now.naturalHeight + "px";
-        delta.appendChild(img_delta);
-    });
+    function load_event(tag) {
+        loaded[tag] = true;
+        if (loaded.now && loaded.ref && loaded.delta) {
+            const diff = document.getElementById("diff");
+            const w = Math.max(img_now.naturalWidth, img_ref.naturalWidth);
+            const h = Math.max(img_now.naturalHeight, img_ref.naturalHeight);
+            diff.style.width = w + "px";
+            diff.style.height = h + "px";
+            const ecompare = document.createElement("div");
+            ecompare.classList.add("pixelcompare");
+            ecompare.setAttribute("data-pixelcompare", "");
+            ecompare.appendChild(img_now);
+            ecompare.appendChild(img_ref);
+            diff.appendChild(ecompare);
+            window.setup_pixelcompare();
+
+            const delta = document.getElementById("delta");
+            delta.style.width = img_delta.naturalWidth + "px";
+            delta.style.height = img_delta.naturalHeight + "px";
+            delta.appendChild(img_delta);
+        }
+    }
+
+    img_now.addEventListener("load", () => load_event("now"));
+    img_ref.addEventListener("load", () => load_event("ref"));
+    img_delta.addEventListener("load", () => load_event("delta"));
 });
         </script>
     </head
@@ -608,7 +579,7 @@ document.addEventListener("DOMContentLoaded", () => {
       <p>New <a id="new"></a> on the left, reference on the right.</p>
       <div id="diff">
       </div>
-      <h2>Changed pixels in red, ignored changes in green</h2>
+      <h2>Changed pixels in red, ignored changes in green, ignored anti-aliasing changes is in yellow/orange</h2>
       <div id="delta">
       </div>
     </body>

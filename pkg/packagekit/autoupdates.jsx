@@ -1,39 +1,27 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2017 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 import cockpit from "cockpit";
-import React from "react";
-import PropTypes from 'prop-types';
+import React, { useState } from "react";
+import { Alert } from "@patternfly/react-core/dist/esm/components/Alert/index.js";
+import { Button } from "@patternfly/react-core/dist/esm/components/Button/index.js";
+import { Flex, FlexItem } from "@patternfly/react-core/dist/esm/layouts/Flex/index.js";
+import { Form, FormGroup } from "@patternfly/react-core/dist/esm/components/Form/index.js";
+import { FormSelect, FormSelectOption } from "@patternfly/react-core/dist/esm/components/FormSelect/index.js";
 import {
-    Alert, Button, Flex, FlexItem, Form, FormGroup,
-    FormSelect, FormSelectOption,
-    Modal, Radio, TimePicker,
-} from '@patternfly/react-core';
+    Modal, ModalBody, ModalFooter, ModalHeader
+} from '@patternfly/react-core/dist/esm/components/Modal/index.js';
+import { Radio } from "@patternfly/react-core/dist/esm/components/Radio/index.js";
+import { TimePicker } from "@patternfly/react-core/dist/esm/components/TimePicker/index.js";
 
 import { install_dialog } from "cockpit-components-install-dialog.jsx";
+import { useDialogs } from "dialogs.jsx";
+
+import { debug } from "./utils";
 
 const _ = cockpit.gettext;
-
-function debug() {
-    if (window.debugging == "all" || window.debugging == "packagekit")
-        console.debug.apply(console, arguments);
-}
 
 /**
  * Package manager specific implementations; PackageKit does not cover
@@ -53,63 +41,14 @@ class ImplBase {
     }
 
     // Init data members. Return a promise that resolves when done.
-    getConfig() {
+    async getConfig() {
         throw new Error("abstract method");
     }
 
     // Update configuration for given non-null values, and update member variables on success;
     // return a promise that resolves when done, or fails when configuration writing fails
-    setConfig(enabled, type, day, time) {
+    async setConfig(enabled, type, day, time) {
         throw new Error("abstract method", enabled, type, day, time);
-    }
-}
-
-class DnfImpl extends ImplBase {
-    getConfig() {
-        return new Promise((resolve, reject) => {
-            this.packageName = "dnf-automatic";
-
-            // - dnf has two ways to enable automatic updates: Either by enabling dnf-automatic-install.timer
-            //   or by setting "apply_updates = yes" in the config file and enabling dnf-automatic.timer
-            // - the config file determines whether to apply security updates only
-            // - by default this runs every day (OnUnitInactiveSec=1d), but the timer can be changed with a timer unit
-            //   drop-in, so get the last line
-            cockpit.script("set -e; if rpm -q " + this.packageName + " >/dev/null; then echo installed; fi; " +
-                           "if grep -q '^[ \\t]*upgrade_type[ \\t]*=[ \\t]*security' /etc/dnf/automatic.conf; then echo security; fi; " +
-                           "TIMER=dnf-automatic-install.timer; " +
-                           "if systemctl --quiet is-enabled dnf-automatic-install.timer 2>/dev/null; then echo enabled; " +
-                           "elif systemctl --quiet is-enabled dnf-automatic.timer 2>/dev/null && grep -q '^[ \t]*apply_updates[ \t]*=[ \t]*yes' " +
-                           "    /etc/dnf/automatic.conf; then echo enabled; TIMER=dnf-automatic.timer; " +
-                           "fi; " +
-                           'OUT=$(systemctl cat $TIMER 2>/dev/null || true); ' +
-                           'echo "$OUT" | grep "^OnUnitInactiveSec= *[^ ]" | tail -n1; ' +
-                           'echo "$OUT" | grep "^OnCalendar= *[^ ]" | tail -n1; ',
-                           [], { err: "message" })
-                    .then(output => {
-                        this.installed = (output.indexOf("installed\n") >= 0);
-                        this.enabled = (output.indexOf("enabled\n") >= 0);
-                        this.type = (output.indexOf("security\n") >= 0) ? "security" : "all";
-
-                        // if we have OnCalendar=, use that (we disable OnUnitInactiveSec= in our drop-in)
-                        const calIdx = output.indexOf("OnCalendar=");
-                        if (calIdx >= 0) {
-                            this.parseCalendar(output.substr(calIdx).split('\n')[0].split("=")[1]);
-                        } else {
-                            if (output.indexOf("InactiveSec=1d\n") >= 0)
-                                this.day = this.time = "";
-                            else if (this.installed)
-                                this.supported = false;
-                        }
-
-                        debug(`dnf getConfig: supported ${this.supported}, enabled ${this.enabled}, type ${this.type}, day ${this.day}, time ${this.time}, installed ${this.installed}; raw response '${output}'`);
-                        resolve();
-                    })
-                    .catch(error => {
-                        console.error("dnf getConfig failed:", error);
-                        this.supported = false;
-                        resolve();
-                    });
-        });
     }
 
     parseCalendar(spec) {
@@ -131,18 +70,64 @@ class DnfImpl extends ImplBase {
         }
 
         // now there should only be a time left
-        if (words.length == 1 && validTime.test(words[0]))
+        if (words.length === 1 && validTime.test(words[0]))
             this.time = words[0].replace(/^0+/, "");
         else
             this.supported = false;
     }
+}
 
-    setConfig(enabled, type, day, time) {
+class Dnf4Impl extends ImplBase {
+    async getConfig() {
+        this.packageName = "dnf-automatic";
+
+        try {
+            // - dnf 4 has two ways to enable automatic updates: Either by enabling dnf-automatic-install.timer
+            //   or by setting "apply_updates = yes" in the config file and enabling dnf-automatic.timer
+            // - the config file determines whether to apply security updates only
+            // - by default this runs every day (OnUnitInactiveSec=1d), but the timer can be changed with a timer unit
+            //   drop-in, so get the last line
+            const output = await cockpit.script(
+                "set -e; if rpm -q " + this.packageName + " >/dev/null; then echo installed; fi; " +
+                "if grep -q '^[ \\t]*upgrade_type[ \\t]*=[ \\t]*security' /etc/dnf/automatic.conf; then echo security; fi; " +
+                "TIMER=dnf-automatic-install.timer; " +
+                "if systemctl --quiet is-enabled dnf-automatic-install.timer 2>/dev/null; then echo enabled; " +
+                "elif systemctl --quiet is-enabled dnf-automatic.timer 2>/dev/null && grep -q '^[ \t]*apply_updates[ \t]*=[ \t]*yes' " +
+                "    /etc/dnf/automatic.conf; then echo enabled; TIMER=dnf-automatic.timer; " +
+                "fi; " +
+                'OUT=$(systemctl cat $TIMER 2>/dev/null || true); ' +
+                'echo "$OUT" | grep "^OnUnitInactiveSec= *[^ ]" | tail -n1; ' +
+                'echo "$OUT" | grep "^OnCalendar= *[^ ]" | tail -n1; ',
+                [], { err: "message" });
+
+            this.installed = (output.indexOf("installed\n") >= 0);
+            this.enabled = (output.indexOf("enabled\n") >= 0);
+            this.type = (output.indexOf("security\n") >= 0) ? "security" : "all";
+
+            // if we have OnCalendar=, use that (we disable OnUnitInactiveSec= in our drop-in)
+            const calIdx = output.indexOf("OnCalendar=");
+            if (calIdx >= 0) {
+                this.parseCalendar(output.substring(calIdx).split('\n')[0].split("=")[1]);
+            } else {
+                if (output.indexOf("InactiveSec=1d\n") >= 0)
+                    this.day = this.time = "";
+                else if (this.installed)
+                    this.supported = false;
+            }
+
+            debug(`dnf4 getConfig: supported ${this.supported}, enabled ${this.enabled}, type ${this.type}, day ${this.day}, time ${this.time}, installed ${this.installed}; raw response '${output}'`);
+        } catch (error) {
+            console.error("dnf4 getConfig failed:", error);
+            this.supported = false;
+        }
+    }
+
+    async setConfig(enabled, type, day, time) {
         const timerConf = "/etc/systemd/system/dnf-automatic-install.timer.d/time.conf";
         let script = "set -e; ";
 
         if (type !== null) {
-            const value = (type == "security") ? "security" : "default";
+            const value = (type === "security") ? "security" : "default";
 
             // normally upgrade_type = should already be in the file, so replace that line;
             // if it's not already present, append it to the file
@@ -160,9 +145,9 @@ class DnfImpl extends ImplBase {
                 // restore defaults
                 script += "rm -f " + timerConf + "; ";
             } else {
-                if (day == null)
+                if (day === null)
                     day = this.day;
-                if (time == null)
+                if (time === null)
                     time = this.time;
                 script += "mkdir -p /etc/systemd/system/dnf-automatic-install.timer.d; ";
                 script += "printf '[Timer]\\nOnBootSec=\\nOnCalendar=" + day + " " + time + "\\n' > " + timerConf + "; ";
@@ -176,14 +161,22 @@ class DnfImpl extends ImplBase {
             script += "systemctl " + (enabled ? "enable" : "disable") + " --now dnf-automatic-install.timer; ";
 
             if (enabled) {
-                // HACK: enable automatic reboots after updating; dnf-automatic does not leave a log file behind for
-                // deciding whether it actually installed anything, so resort to grepping the journal for the last run
-                // (https://bugzilla.redhat.com/show_bug.cgi?id=1491190)
-                script += "mkdir -p /etc/systemd/system/dnf-automatic-install.service.d; ";
-                script += "printf '[Service]\\nExecStartPost=/bin/sh -ec \"" +
+                /* dnf 4.15+ supports automatic reboots; check if the config option exists, and if so, change the
+                   default to "when-needed"; but be strict about the format, to avoid changing a customized setting */
+                script += "if grep '^[[:space:]]*reboot\\b' /etc/dnf/automatic.conf; then ";
+                script += "  sed -i 's/^reboot = never$/reboot = when-needed/' /etc/dnf/automatic.conf; ";
+                // and drop the previous hack on upgrades */
+                script += "  rm -f " + rebootConf + "; ";
+                /* HACK for older dnf: enable automatic reboots after updating; dnf-automatic does not leave a log
+                   file behind for deciding whether it actually installed anything, so resort to grepping the journal
+                   for the last run (https://bugzilla.redhat.com/show_bug.cgi?id=1491190) */
+                script += "else ";
+                script += "  mkdir -p /etc/systemd/system/dnf-automatic-install.service.d; ";
+                script += "  printf '[Service]\\nExecStartPost=/bin/sh -ec \"" +
                           "if systemctl status --no-pager --lines=100 dnf-automatic-install.service| grep -q ===========$$; then " +
                           "shutdown -r +5 rebooting after applying package updates; fi\"\\n' > " + rebootConf + "; ";
-                script += "systemctl daemon-reload; ";
+                script += "  systemctl daemon-reload; ";
+                script += "fi";
             } else {
                 // also make sure that the legacy unit name is disabled; this can fail if the unit does not exist
                 script += "systemctl disable --now dnf-automatic.timer 2>/dev/null || true; ";
@@ -191,245 +184,342 @@ class DnfImpl extends ImplBase {
             }
         }
 
-        debug(`setConfig(${enabled}, "${type}", "${day}", "${time}"): script "${script}"`);
+        debug(`dnf4 setConfig(${enabled}, "${type}", "${day}", "${time}"): script "${script}"`);
 
-        return cockpit.script(script, [], { superuser: "require" })
-                .then(() => {
-                    debug("dnf setConfig: configuration updated successfully");
-                    if (enabled !== null)
-                        this.enabled = enabled;
-                    if (type !== null)
-                        this.type = type;
-                    if (day !== null)
-                        this.day = day;
-                    if (time !== null)
-                        this.time = time;
-                })
-                .catch(error => console.error("dnf setConfig failed:", error.toString()));
+        try {
+            await cockpit.script(script, [], { superuser: "require" });
+            debug("dnf4 setConfig: configuration updated successfully");
+            if (enabled !== null)
+                this.enabled = enabled;
+            if (type !== null)
+                this.type = type;
+            if (day !== null)
+                this.day = day;
+            if (time !== null)
+                this.time = time;
+        } catch (error) {
+            console.error("dnf4 setConfig failed:", error.toString());
+        }
+    }
+}
+
+class Dnf5Impl extends ImplBase {
+    async getConfig() {
+        this.packageName = "dnf5-plugin-automatic";
+        this.configFile = "/etc/dnf/dnf5-plugins/automatic.conf";
+
+        try {
+            await cockpit.spawn(["rpm", "-q", this.packageName], { err: "ignore" });
+            this.installed = true;
+        } catch (ex) {
+            this.installed = false;
+            debug("dnf5 getConfig: not installed:", ex);
+            return;
+        }
+
+        // - dnf 5 only has a single timer dnf5-automatic.timer and a config file with
+        //   "apply_updates" (yes/no) and "upgrade_type" (default/security)
+        // - by default this runs every day (OnCalendar)
+        try {
+            const output = await cockpit.script(
+                "set -eu;" +
+                "if grep -q '^[ \\t]*upgrade_type[ \\t]*=[ \\t]*security' " + this.configFile + "; then echo security; fi; " +
+                "if systemctl --quiet is-enabled dnf5-automatic.timer && " +
+                "  grep -q '^[ \t]*apply_updates[ \t]*=[ \t]*yes' " + this.configFile + "; then echo enabled; fi; " +
+                'OUT=$(systemctl cat dnf5-automatic.timer || true); ' +
+                'echo "$OUT" | grep "^OnUnitInactiveSec= *[^ ]" | tail -n1; ' +
+                'echo "$OUT" | grep "^OnCalendar= *[^ ]" | tail -n1; ',
+                [], { err: "message" });
+
+            this.enabled = (output.indexOf("enabled\n") >= 0);
+            this.type = (output.indexOf("security\n") >= 0) ? "security" : "all";
+
+            // if we have OnCalendar=, use that (we disable OnUnitInactiveSec= in our drop-in)
+            const calIdx = output.indexOf("OnCalendar=");
+            if (calIdx >= 0) {
+                this.parseCalendar(output.substring(calIdx).split('\n')[0].split("=")[1]);
+            } else {
+                if (output.indexOf("InactiveSec=1d\n") >= 0)
+                    this.day = this.time = "";
+                else if (this.installed)
+                    this.supported = false;
+            }
+
+            debug(`dnf5 getConfig: supported ${this.supported}, enabled ${this.enabled}, type ${this.type}, day ${this.day}, time ${this.time}, installed ${this.installed}; raw response '${output}'`);
+        } catch (error) {
+            console.error("dnf5 getConfig failed:", error);
+            this.supported = false;
+        }
+    }
+
+    async setConfig(enabled, type, day, time) {
+        const timerConfD = "/etc/systemd/system/dnf5-automatic.timer.d";
+        const timerConf = timerConfD + "/time.conf";
+        let script = "set -e; ";
+
+        // there's no default config file, admins are supposed to put their own settings into a new file
+        const settings = [];
+
+        if (type !== null)
+            settings.push(["upgrade_type", (type === "security") ? "security" : "default"]);
+
+        if (time !== null || day !== null) {
+            if (day === "" && time === "") {
+                // restore defaults
+                script += "rm -f " + timerConf + "; ";
+            } else {
+                if (day === null)
+                    day = this.day;
+                if (time === null)
+                    time = this.time;
+                script += "mkdir -p " + timerConfD + "; ";
+                script += "printf '[Timer]\\nOnBootSec=\\nOnCalendar=" + day + " " + time + "\\n' > " + timerConf + "; ";
+                script += "systemctl daemon-reload; ";
+            }
+        }
+
+        if (enabled !== null) {
+            script += "systemctl " + (enabled ? "enable" : "disable") + " --now dnf5-automatic.timer; ";
+
+            if (enabled) {
+                settings.push(["apply_updates", "yes"]);
+                settings.push(["reboot", "when-needed"]);
+            }
+        }
+
+        debug(`dnf5 setConfig(${enabled}, "${type}", "${day}", "${time}"): script "${script}", settings ${settings}`);
+
+        try {
+            if (settings.length > 0) {
+                // parse/update automatic.conf with the new settings; modify existing or append
+                await cockpit.file(this.configFile, { superuser: "require" }).modify(content => {
+                    const lines = content ? content.split('\n') : [];
+                    settings.forEach(([key, value]) => {
+                        const idx = lines.findIndex(line => line.startsWith(key));
+                        if (idx >= 0)
+                            lines[idx] = key + " = " + value;
+                        else
+                            // let's avoid context sensitive parsing/writing; multiple sections are ok
+                            lines.push(`[commands]\n${key} = ${value}`);
+                    });
+                    return lines.join('\n');
+                });
+            }
+
+            await cockpit.script(script, [], { superuser: "require" });
+            debug("dnf5 setConfig: configuration updated successfully");
+            if (enabled !== null)
+                this.enabled = enabled;
+            if (type !== null)
+                this.type = type;
+            if (day !== null)
+                this.day = day;
+            if (time !== null)
+                this.time = time;
+        } catch (error) {
+            console.error("dnf5 setConfig failed:", error.toString());
+        }
     }
 }
 
 // Returns a promise for instantiating "backend"; this will never fail, if
 // automatic updates are not supported, backend will be null.
-export function getBackend(forceReinit) {
+export function getBackend(packagekit_backend, forceReinit) {
     if (!getBackend.promise || forceReinit) {
         debug("getBackend() called first time or forceReinit passed, initializing promise");
         getBackend.promise = new Promise((resolve, reject) => {
-            cockpit.spawn(["bash", "-ec", "command -v zypper dnf apt | head -n1 | xargs --no-run-if-empty basename"], [], { err: "message" })
-                    .then(output => {
-                        output = output.trim();
-                        debug("getBackend(): detection finished, output", output);
-                        const backend = (output === "dnf") ? new DnfImpl() : undefined;
-                        // TODO: apt backend
-                        if (backend)
+            if (packagekit_backend === "dnf5") {
+                const backend = new Dnf5Impl();
+                backend.getConfig().then(() => resolve(backend));
+            } else if (packagekit_backend === "dnf") {
+                // we need to do this runtime check -- you can e.g. install dnf5 on Fedora 40, but it's not the "main" dnf
+                cockpit.spawn(["dnf", "--version"], { err: "message" })
+                        .then(version => {
+                            const backend = version.includes("dnf5") ? new Dnf5Impl() : new Dnf4Impl();
                             backend.getConfig().then(() => resolve(backend));
-                        else
+                        })
+                        .catch(ex => {
+                            console.error("failed to run dnf --version:", ex);
                             resolve(null);
-                    })
-                    .catch(error => {
-                        // the detection shell script is supposed to always succeed
-                        console.error("automatic updates getBackend() detection failed:", error);
-                        resolve(null);
-                    });
+                        });
+            } else {
+                // TODO: apt backend
+                resolve(null);
+            }
         });
     }
-
     return getBackend.promise;
 }
 
-export class AutoUpdates extends React.Component {
-    constructor(props) {
-        super(props);
-        this.state = {
-            pending: false,
-            showModal: false,
-            backend: props.backend,
-            enabled: props.backend && props.backend.enabled,
-            type: props.backend && props.backend.type,
-            day: props.backend && props.backend.day,
-            time: props.backend && props.backend.time && props.backend.time.padStart(5, "0"),
-        };
-        this.handleChange = this.handleChange.bind(this);
-    }
+const AutoUpdatesDialog = ({ backend }) => {
+    const Dialogs = useDialogs();
+    const [pending, setPending] = useState(false);
+    const [enabled, setEnabled] = useState(backend.enabled);
+    const [type, setType] = useState(backend.type);
+    const [day, setDay] = useState(backend.day);
+    const [time, setTime] = useState(backend.time && backend.time.padStart(5, "0"));
 
-    handleChange(event) {
-        const { enabled, type, day, time, hour, minute } = this.state;
-
-        if (hour === null || minute === null)
-            return;
-
-        this.setState({ pending: true });
-        this.state.backend.setConfig(enabled, type, day, time)
-                .always(() => {
-                    this.setState({ pending: false, showModal: false });
-                });
+    function save(event) {
+        setPending(true);
+        backend.setConfig(enabled, type, day, time)
+                .finally(Dialogs.close);
 
         if (event)
             event.preventDefault();
         return false;
     }
 
-    render() {
-        if (!this.state.backend)
-            return null;
-
-        const enabled = !this.state.pending && this.props.privileged;
-        const body = (
-            <Form isHorizontal onSubmit={this.handleChange}>
-                <FormGroup fieldId="type" label={_("Type")} hasNoPaddingTop>
-                    <Radio isChecked={!this.state.enabled}
-                           onChange={e => this.setState({ enabled: false, type: null })}
-                           isDisabled={!enabled}
-                           label={_("No updates")}
-                           id="no-updates"
-                           name="type" />
-                    <Radio isChecked={this.state.enabled && this.state.type === "security"}
-                           onChange={e => this.setState({ enabled: true, type: "security" })}
-                           isDisabled={!enabled}
-                           label={_("Security updates only")}
-                           id="security-updates"
-                           name="type" />
-                    <Radio isChecked={this.state.enabled && this.state.type === "all"}
-                           onChange={e => this.setState({ enabled: true, type: "all" })}
-                           isDisabled={!enabled}
-                           label={_("All updates")}
-                           id="all-updates"
-                           name="type" />
-                </FormGroup>
-
-                {this.state.enabled && <>
-                    <FormGroup fieldId="when" label={_("When")}>
-                        <Flex className="auto-update-group">
-                            <FormSelect id="auto-update-day" isDisabled={!enabled} value={this.state.day == "" ? "everyday" : this.state.day}
-                                        onChange={d => this.setState({ day: d == "everyday" ? "" : d })}>
-                                <FormSelectOption value="everyday" label={_("every day")} />
-                                <FormSelectOption value="mon" label={_("Mondays")} />
-                                <FormSelectOption value="tue" label={_("Tuesdays")} />
-                                <FormSelectOption value="wed" label={_("Wednesdays")} />
-                                <FormSelectOption value="thu" label={_("Thursdays")} />
-                                <FormSelectOption value="fri" label={_("Fridays")} />
-                                <FormSelectOption value="sat" label={_("Saturdays")} />
-                                <FormSelectOption value="sun" label={_("Sundays")} />
-                            </FormSelect>
-
-                            <span className="auto-conf-text">{_("at")}</span>
-
-                            <TimePicker time={this.state.time} is24Hour
-                                        menuAppendTo={() => document.body}
-                                        id="auto-update-time" isDisabled={!enabled}
-                                        invalidFormatErrorMessage={_("Invalid time format")}
-                                        onChange={(time, hour, minute) => this.setState({ time, hour, minute })} />
-                        </Flex>
+    return (
+        <Modal position="top" variant="small" id="automatic-updates-dialog" isOpen
+               onClose={Dialogs.close}>
+            <ModalHeader title={_("Automatic updates")} />
+            <ModalBody>
+                <Form isHorizontal onSubmit={save}>
+                    <FormGroup fieldId="type" label={_("Type")} hasNoPaddingTop>
+                        <Radio isChecked={!enabled}
+                               onChange={() => { setEnabled(false); setType(null) }}
+                               isDisabled={pending}
+                               label={_("No updates")}
+                               id="no-updates"
+                               name="type" />
+                        <Radio isChecked={enabled && type === "security"}
+                               onChange={() => { setEnabled(true); setType("security") }}
+                               isDisabled={pending}
+                               label={_("Security updates only")}
+                               id="security-updates"
+                               name="type" />
+                        <Radio isChecked={enabled && type === "all"}
+                               onChange={() => { setEnabled(true); setType("all") }}
+                               isDisabled={pending}
+                               label={_("All updates")}
+                               id="all-updates"
+                               name="type" />
                     </FormGroup>
 
-                    <Alert variant="info" title={_("This host will reboot after updates are installed.")} isInline />
-                </>}
-            </Form>
+                    {enabled &&
+                    <>
+                        <FormGroup fieldId="when" label={_("When")}>
+                            <Flex className="auto-update-group">
+                                <FormSelect id="auto-update-day"
+                                             isDisabled={pending}
+                                             value={day === "" ? "everyday" : day}
+                                             onChange={(_, d) => setDay(d === "everyday" ? "" : d) }>
+                                    <FormSelectOption value="everyday" label={_("every day")} />
+                                    <FormSelectOption value="mon" label={_("Mondays")} />
+                                    <FormSelectOption value="tue" label={_("Tuesdays")} />
+                                    <FormSelectOption value="wed" label={_("Wednesdays")} />
+                                    <FormSelectOption value="thu" label={_("Thursdays")} />
+                                    <FormSelectOption value="fri" label={_("Fridays")} />
+                                    <FormSelectOption value="sat" label={_("Saturdays")} />
+                                    <FormSelectOption value="sun" label={_("Sundays")} />
+                                </FormSelect>
+
+                                <span className="auto-conf-text">{_("at")}</span>
+
+                                <TimePicker time={time} is24Hour
+                                             menuAppendTo={() => document.body}
+                                             id="auto-update-time" isDisabled={pending}
+                                             invalidFormatErrorMessage={_("Invalid time format")}
+                                             onChange={(_, time) => setTime(time)} />
+                            </Flex>
+                        </FormGroup>
+
+                        <Alert variant="info" title={_("This host will reboot after updates are installed.")} isInline />
+                    </>}
+                </Form>
+            </ModalBody>
+            <ModalFooter>
+                <Button variant="primary"
+                        isLoading={pending}
+                        isDisabled={pending}
+                        onClick={save}>
+                    {_("Save changes")}
+                </Button>
+                <Button variant="link"
+                        isDisabled={pending}
+                        onClick={Dialogs.close}>
+                    {_("Cancel")}
+                </Button>
+            </ModalFooter>
+        </Modal>);
+};
+
+export const AutoUpdates = ({ privileged, packagekit_backend, initial_backend }) => {
+    const Dialogs = useDialogs();
+    const [backend, setBackend] = useState(initial_backend);
+
+    if (!backend)
+        return null;
+
+    let state = null;
+    if (!backend.enabled)
+        state = _("Disabled");
+    if (!backend.installed)
+        state = _("Not set up");
+
+    const days = {
+        "": _("every day"),
+        mon: _("every Monday"),
+        tue: _("every Tuesday"),
+        wed: _("every Wednesday"),
+        thu: _("every Thursday"),
+        fri: _("every Friday"),
+        sat: _("every Saturday"),
+        sun: _("every Sunday")
+    };
+
+    let desc = null;
+
+    if (backend.enabled && backend.supported) {
+        const day = days[backend.day];
+        const time = backend.time;
+        desc = backend.type === "security"
+            ? cockpit.format(_("Security updates will be applied $0 at $1"), day, time)
+            : cockpit.format(_("Updates will be applied $0 at $1"), day, time);
+    }
+
+    if (privileged && backend.installed && !backend.supported)
+        return (
+            <div id="autoupdates-settings">
+                <Alert isInline
+                       variant="info"
+                       className="autoupdates-card-error"
+                       title={_("Failed to parse unit files for dnf-automatic.timer or dnf-automatic-install.timer. Please remove custom overrides to configure automatic updates.")} />
+            </div>
         );
 
-        let state = null;
-        if (!this.state.backend.enabled)
-            state = _("Disabled");
-        if (!this.state.backend.installed)
-            state = _("Not set up");
-
-        const days = {
-            "": _("every day"),
-            mon: _("every Monday"),
-            tue: _("every Tuesday"),
-            wed: _("every Wednesday"),
-            thu: _("every Thursday"),
-            fri: _("every Friday"),
-            sat: _("every Saturday"),
-            sun: _("every Sunday")
-        };
-
-        let desc = null;
-
-        if (this.state.backend.enabled && this.state.backend.supported) {
-            const day = days[this.state.backend.day];
-            const time = this.state.backend.time;
-            desc = this.state.backend.type == "security"
-                ? cockpit.format(_("Security updates will be applied $0 at $1"), day, time)
-                : cockpit.format(_("Updates will be applied $0 at $1"), day, time);
-        }
-
-        const self = this;
-
-        if (enabled && this.state.backend.installed && !this.state.backend.supported)
-            return (
-                <div id="autoupdates-settings">
-                    <Alert isInline
-                        variant="info"
-                        className="autoupdates-card-error"
-                        title={_("Failed to parse unit files for dnf-automatic.timer or dnf-automatic-install.timer. Please remove custom overrides to configure automatic updates.")} />
-                </div>);
-
-        return (<>
-            <div id="autoupdates-settings">
-                <Flex alignItems={{ default: 'alignItemsCenter' }}>
-                    <Flex grow={{ default: 'grow' }} alignItems={{ default: 'alignItemsBaseline' }}>
-                        <FlexItem>
-                            <b>{_("Automatic updates")}</b>
-                        </FlexItem>
-                        <FlexItem>
-                            {state}
-                        </FlexItem>
-                    </Flex>
-                    <Flex>
-                        <Button variant="secondary"
-                                isDisabled={!enabled}
-                                isSmall
-                                onClick={() => {
-                                    if (!this.state.backend.installed) {
-                                        install_dialog(this.state.backend.packageName)
-                                                .then(() => {
-                                                    getBackend(true).then(b => {
-                                                        self.setState({
-                                                            backend: b,
-                                                            enabled: b.enabled,
-                                                            type: b.type,
-                                                            day: b.day,
-                                                            time: b.time && b.time.padStart(5, "0"),
-                                                            showModal: true,
-                                                        });
-                                                    });
-                                                }, () => null);
-                                    } else {
-                                        this.setState({ showModal: true });
-                                    }
-                                }}>
-                            {!this.state.backend.installed ? _("Enable") : _("Edit")}
-                        </Button>
-                    </Flex>
+    return (
+        <div id="autoupdates-settings">
+            <Flex alignItems={{ default: 'alignItemsCenter' }}>
+                <Flex grow={{ default: 'grow' }} alignItems={{ default: 'alignItemsBaseline' }}>
+                    <FlexItem>
+                        <b>{_("Automatic updates")}</b>
+                    </FlexItem>
+                    <FlexItem>
+                        {state}
+                    </FlexItem>
                 </Flex>
-                {desc}
-            </div>
-            <Modal position="top" variant="small" id="automatic-updates-dialog" isOpen={this.state.showModal}
-                title={_("Automatic updates")}
-                onClose={() => this.setState({ showModal: false })}
-                footer={
-                    <>
-                        <Button variant="primary"
-                                isLoading={ this.state.pending }
-                                isDisabled={ this.state.pending }
-                                onClick={ this.handleChange }>
-                            {_("Save changes")}
-                        </Button>
-                        <Button variant="link"
-                                isDisabled={ this.state.pending }
-                                onClick={() => this.setState({ showModal: false })}>
-                            {_("Cancel")}
-                        </Button>
-                    </>
-                }>
-                {body}
-            </Modal>
-        </>);
-    }
-}
-
-AutoUpdates.propTypes = {
-    privileged: PropTypes.bool.isRequired,
-    backend: PropTypes.object.isRequired,
+                <Flex>
+                    <Button variant="secondary"
+                            isDisabled={!privileged}
+                            size="sm"
+                            onClick={() => {
+                                if (!backend.installed) {
+                                    install_dialog(backend.packageName)
+                                            .then(() => {
+                                                getBackend(packagekit_backend, true).then(b => {
+                                                    setBackend(b);
+                                                    Dialogs.show(<AutoUpdatesDialog backend={b} />);
+                                                });
+                                            }, () => null);
+                                } else {
+                                    Dialogs.show(<AutoUpdatesDialog backend={backend} />);
+                                }
+                            }}>
+                        {!backend.installed ? _("Enable") : _("Edit")}
+                    </Button>
+                </Flex>
+            </Flex>
+            {desc}
+        </div>);
 };

@@ -1,55 +1,51 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2013 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
 
 import base64
-import time
+import json
 import os
+import re
 import subprocess
+import time
 
-import parent
-from testlib import *
+import testlib
 
 
-@skipDistroPackage()
-class TestConnection(MachineCase):
+class TestConnection(testlib.MachineCase):
     def setUp(self):
         super().setUp()
         self.ws_executable = f"{self.libexecdir}/cockpit-ws"
 
     def ostree_setup_ws(self):
-        '''Overlay cockpit-ws package on OSTree image
+        """Overlay cockpit-ws package on OSTree image
 
         Disable the cockpit/ws container. This is for tests that don't work with the container,
         and to make sure that overlaying cockpit-ws works as well.
-        '''
+        """
         m = self.machine
-        if not m.ostree_image:
+        if not m.ostree_image or "bootc" in m.image:
             return
 
         # uninstall cockpit/ws container startup script
         m.execute("rm /etc/systemd/system/cockpit.service")
         # overlay cockpit-ws rpm
-        m.execute("rpm-ostree install --cache-only /var/tmp/build-results/cockpit-ws-*.rpm")
-        m.spawn("sync && sync && sync && sleep 0.1 && reboot", "reboot")
-        m.wait_reboot()
+        m.execute("rpm-ostree install --cache-only /var/tmp/cockpit-ws-*.rpm", timeout=180)
+        m.reboot()
 
-    @skipBrowser("Firefox cannot work with cookies", "firefox")
+    def assertNoAdminProcessLeaks(self):
+        """Check that machine did not leak any bridges or ssh-agent admin processes"""
+        m = self.machine
+        try:
+            # there may still be user-wide ones like dbus-broker
+            m.execute("while pgrep -au admin '(cockpit|ssh-agent)'; do sleep 0.1; done", timeout=30)
+        except RuntimeError:
+            # show the leaked processes in the assertion
+            self.fail(m.execute("pgrep -au admin '(cockpit|ssh-agent)'"))
+
     def testBasic(self):
         m = self.machine
 
@@ -59,8 +55,8 @@ class TestConnection(MachineCase):
         # on OSTree, also check with overlaid cockpit-ws rpm
         if m.ostree_image:
             def ws_start():
-                m.execute(r"""set -e;
-                    mkdir -p /etc/systemd/system/cockpit.service.d/ &&
+                m.execute(r"""
+                    mkdir -p /etc/systemd/system/cockpit.service.d/
                     printf "[Service]\nExecStart=\n%s --no-tls" `grep ExecStart= /lib/systemd/system/cockpit.service` \
                             > /etc/systemd/system/cockpit.service.d/notls.conf
                     systemctl daemon-reload
@@ -94,13 +90,12 @@ class TestConnection(MachineCase):
         b.set_val("#login-user-input", "admin")
         b.set_val("#login-password-input", "foobar")
         b.click('#login-button')
-        b.expect_load()
         b.enter_page("/system")
 
         # cookie should not be marked as secure, it's not https
         cookie = b.cookie("cockpit")
         self.assertTrue(cookie["httpOnly"])
-        self.assertEqual(cookie["sameSite"], "Strict")
+        self.assertEqual(cookie["sameSite"], "strict")
         self.assertFalse(cookie["secure"])
 
         # take cockpit-ws down on the server page
@@ -110,36 +105,39 @@ class TestConnection(MachineCase):
 
         start_cockpit()
         b.click("#machine-reconnect")
-        b.expect_load()
         b.wait_visible("#login")
         b.set_val("#login-user-input", "admin")
         b.set_val("#login-password-input", "foobar")
 
         # sever the connection on the login page
-        m.execute("iptables -w -I INPUT -p tcp --dport 9090 -j REJECT --reject-with tcp-reset")
+        stop_cockpit()
         b.click('#login-button')
-        with b.wait_timeout(20):
-            b.wait_text_not('#login-fatal-message', "")
-        m.execute("iptables -w -D INPUT -p tcp --dport 9090 -j REJECT --reject-with tcp-reset")
+        b.wait_text_not('#login-fatal-message', "")
+        start_cockpit()
         b.reload()
         b.wait_visible("#login")
         b.set_val("#login-user-input", "admin")
         b.set_val("#login-password-input", "foobar")
         b.click('#login-button')
-        b.expect_load()
         b.enter_page("/system")
 
         # sever the connection on the server page
-        m.execute("iptables -w -I INPUT -p tcp --dport 9090 -j REJECT")
-        b.switch_to_top()
-        with b.wait_timeout(60):
-            b.wait_visible(".curtains-ct")
+        # would be nice to use `firewall-cmd --add-rich-rule`, but firewalld always allows "established" connections
+        m.execute("nft add table ip cockpittest")
+        m.execute("nft add chain ip cockpittest INPUT '{ type filter hook input priority 0; policy accept; }'")
+        m.execute("nft insert rule ip cockpittest INPUT tcp dport 9090 reject")
 
-        b.wait_in_text(".curtains-ct h1", "Disconnected")
-        b.wait_in_text('.curtains-ct .pf-c-empty-state__body', "Connection has timed out.")
-        m.execute("iptables -w -D INPUT -p tcp --dport 9090 -j REJECT")
+        try:
+            b.switch_to_top()
+            with b.wait_timeout(90):
+                b.wait_visible(".curtains-ct")
+
+            b.wait_in_text(".curtains-ct h1", "Disconnected")
+            b.wait_in_text('.curtains-ct .pf-v6-c-empty-state__body', "Connection has timed out.")
+        finally:
+            m.execute("nft delete table ip cockpittest")
+
         b.click("#machine-reconnect")
-        b.expect_load()
         b.enter_page("/system")
         b.logout()
 
@@ -149,34 +147,37 @@ class TestConnection(MachineCase):
         self.assertTrue(cookie["httpOnly"])
         self.assertFalse(cookie["secure"])
 
-        if not m.ostree_image:  # cannot write to /usr on OSTree, and cockpit-session is in a container
-            # damage cockpit-session permissions, expect generic error message
-            m.execute(f"chmod g-x {self.libexecdir}/cockpit-session")
-            b.open("/system")
-            b.wait_in_text('#login-fatal-message', "Internal error in login process")
-            m.execute(f"chmod g+x {self.libexecdir}/cockpit-session")
+        self.assertNoAdminProcessLeaks()
 
-            self.allow_journal_messages(".*cockpit-session: bridge program failed.*")
+        if not m.ws_container and not m.ostree_image:  # no cockpit-session or r/o file system
+            # damage cockpit-session socket → "Authentication not available"
+            m.execute(f"chmod g-x {self.libexecdir}/cockpit-session")
+            try:
+                m.execute("mv /run/cockpit/session /run/cockpit/session.disabled")
+                b.open("/system")
+                b.try_login()
+                # .. but the login page does not expose the error very specifically
+                b.wait_in_text('#login-error-title', "Authentication failed")
+            finally:
+                m.execute("mv /run/cockpit/session.disabled /run/cockpit/session")
+
+            self.allow_journal_messages("/run/cockpit/session: couldn't connect.*")
 
             # pretend cockpit-bridge is not installed, expect specific error message
-            m.execute("mv /usr/bin/cockpit-bridge /usr/bin/cockpit-bridge.disabled")
+            m.execute("while B=$(command -v cockpit-bridge); do mv $B ${B}.disabled; done")
             b.open("/system")
-            b.wait_visible("#login")
-            b.set_val("#login-user-input", "admin")
-            b.set_val("#login-password-input", "foobar")
-            b.click('#login-button')
-            b.wait_visible('#login-fatal-message')
-            b.wait_text('#login-fatal-message', "The cockpit package is not installed")
-            m.execute("mv /usr/bin/cockpit-bridge.disabled /usr/bin/cockpit-bridge")
+            b.try_login()
+            b.wait_in_text('#login-error-message', "Install the cockpit-system package")
+            m.execute("while B=$(command -v cockpit-bridge.disabled); do mv $B ${B%.disabled}; done")
 
-        # Lets crash a systemd-crontrolled process and see if we get a proper backtrace in the logs
+        # Lets crash a systemd-controlled process and see if we get a proper backtrace in the logs
         # This helps with debugging failures in the tests elsewhere
-        m.execute("""mkdir -p /run/systemd/system/systemd-hostnamed.service.d
-                     printf '[Service]\nLimitCORE=infinity\n' > /run/systemd/system/systemd-hostnamed.service.d/core.conf
-                     systemctl daemon-reload
+        m.write("/run/systemd/system/systemd-hostnamed.service.d/core.conf",
+                "[Service]\nLimitCORE=infinity\n")
+        m.execute("""systemctl daemon-reload
                      systemctl restart systemd-hostnamed
                      pkill -e -SEGV systemd-hostnam""")
-        wait(lambda: m.execute("journalctl -b | grep 'Process.*systemd-hostnam.*of user.*dumped core.'"))
+        testlib.wait(lambda: m.execute("journalctl -b | grep 'Process.*systemd-hostnam.*of user.*dumped core.'"))
 
         # Make sure the core dumps exist in the directory, so we can download them
         cores = m.execute("find /var/lib/systemd/coredump -type f")
@@ -185,7 +186,8 @@ class TestConnection(MachineCase):
         self.allow_core_dumps = True
         self.allow_journal_messages(".*org.freedesktop.hostname1.*DBus.Error.NoReply.*")
 
-    @skipImage("OSTree doesn't use systemd units", "fedora-coreos")
+    @testlib.skipWsContainer("cockpit/ws doesn't use systemd units")
+    @testlib.nondestructive
     def testUnitLifecycle(self):
         m = self.machine
 
@@ -205,92 +207,111 @@ class TestConnection(MachineCase):
                 expect_active(f"cockpit-wsinstance-{instance}.service", instance in http_instances)
             # number of https instances
             expect_active("cockpit-wsinstance-https-factory.socket", instance_sockets)
-            for _type in ["service", "socket"]:
-                out = m.execute(f"systemctl --no-legend -t {_type} list-units cockpit-wsinstance-https@*")
+            for unit_type in ["service", "socket"]:
+                out = m.execute(f"systemctl --no-legend -t {unit_type} list-units cockpit-wsinstance-https@*")
                 count = len(out.strip().splitlines())
                 self.assertEqual(count, https_instances, out)
+            # instance sockets get cleaned up when stopping cockpit.socket or the instances
+            if not ws_socket or not instance_sockets:
+                self.assertEqual(
+                    m.execute("test ! -e /run/cockpit/wsinstance/ || ls /run/cockpit/wsinstance/").strip(),
+                    "")
 
         # at the beginning, no cockpit related units are running
-        expect_actives(False, False, [])
+        m.execute("systemctl reset-failed")
+        m.stop_cockpit()
+        expect_actives(ws_socket=False, instance_sockets=False, http_instances=[])
 
         # http only mode
 
         m.start_cockpit(tls=False)
-        expect_actives(True, False, [])
+        expect_actives(ws_socket=True, instance_sockets=False, http_instances=[])
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
 
-        expect_actives(True, True, ["http"])
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"])
         self.assertRaises(subprocess.CalledProcessError, m.execute,
                           "curl --silent https://127.0.0.1:9090")
+        self.allow_journal_messages("cockpit-tls: got TLS connection, but our server does not have a certificate/key.*")
         # c-tls knows it can't do https, and not activate that instance
-        expect_actives(True, True, ["http"])
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"])
 
         m.restart_cockpit()
-        expect_actives(True, True, ["http"])
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"])
 
         m.stop_cockpit()
-        expect_actives(False, False, [])
+        expect_actives(ws_socket=False, instance_sockets=False, http_instances=[])
 
         # cleans up also when cockpit-tls crashes or idle-exits, not just by explicit stop request
         m.start_cockpit(tls=False)
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
         m.execute("pkill -e cockpit-tls")
-        expect_actives(True, False, [])
+        expect_actives(ws_socket=True, instance_sockets=False, http_instances=[])
 
         # and recovers from that
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
-        expect_actives(True, True, ["http"])
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"])
+
+        # cleans up instances when killing the DynamicUser helper unit
+        m.start_cockpit(tls=False)
+        self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"])
+        m.execute("systemctl stop cockpit-wsinstance-socket-user")
+        expect_actives(ws_socket=True, instance_sockets=False, http_instances=[])
 
         # https mode
 
         m.start_cockpit(tls=True)
-        expect_actives(True, False, [], 0)
+        expect_actives(ws_socket=True, instance_sockets=False, http_instances=[], https_instances=0)
 
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
 
-        expect_actives(True, True, ["http"], 0)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=0)
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent -k --head https://127.0.0.1:9090"))
-        expect_actives(True, True, ["http"], 1)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=1)
 
         m.restart_cockpit()
-        expect_actives(True, True, ["http"], 1)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=1)
 
         m.stop_cockpit()
-        expect_actives(False, False, [], 0)
+        expect_actives(ws_socket=False, instance_sockets=False, http_instances=[], https_instances=0)
 
         m.start_cockpit(tls=True)
-        expect_actives(True, False, [], 0)
+        expect_actives(ws_socket=True, instance_sockets=False, http_instances=[], https_instances=0)
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
 
-        expect_actives(True, True, ["http"], 0)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=0)
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent -k --head https://127.0.0.1:9090"))
-        expect_actives(True, True, ["http"], 1)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=1)
 
         # cleans up also when cockpit-tls crashes or idle-exits, not just by explicit stop request
         m.execute("pkill -e cockpit-tls")
-        expect_actives(True, False, [], 0)
+        expect_actives(ws_socket=True, instance_sockets=False, http_instances=[], https_instances=0)
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9090"))
-        expect_actives(True, True, ["http"], 0)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=0)
         # next https request after crash doesn't leak an instance
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent -k --head https://127.0.0.1:9090"))
-        expect_actives(True, True, ["http"], 1)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=1)
 
         # instance service+socket going away does not confuse cockpit-tls' bookkeeping
         m.execute("systemctl stop cockpit-wsinstance-https@*.service cockpit-wsinstance-https@*.socket")
-        expect_actives(True, True, ["http"], 0)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=0)
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --show-error -k --head https://127.0.0.1:9090"))
-        expect_actives(True, True, ["http"], 1)
+        expect_actives(ws_socket=True, instance_sockets=True, http_instances=["http"], https_instances=1)
 
         # sockets are inaccessible to users, only to cockpit-tls
         for s in ["http.sock", "https-factory.sock"]:
             out = m.execute(f"su -c '! nc -U /run/cockpit/wsinstance/{s} 2>&1 || exit 1' admin")
             self.assertIn("Permission denied", out)
 
-    @skipImage("OSTree doesn't use systemd units", "fedora-coreos")
+    @testlib.skipWsContainer("cockpit/ws doesn't use systemd units")
+    @testlib.nondestructive
     def testHttpsInstanceDoS(self):
         m = self.machine
         # prevent generating core dump artifacts
+        orig = m.execute("cat /proc/sys/kernel/core_pattern").strip()
         m.execute("echo core > /proc/sys/kernel/core_pattern")
+        self.addCleanup(m.execute, f"echo '{orig}' > /proc/sys/kernel/core_pattern")
+        self.addCleanup(m.execute, "systemctl reset-failed")
         m.start_cockpit(tls=True)
 
         # some netcat versions need an explicit shutdown option, others default to shutting down and don't have -N
@@ -301,10 +322,10 @@ class TestConnection(MachineCase):
         # number of https instances is bounded (DoS prevention)
         # with MaxTasks=200 und 2 threads per ws instance we should have a
         # rough limit of 100 instances, so at some point curl should start failing
-        m.execute("su -s /bin/sh -c 'RC=1; for i in `seq 120`; do "
+        m.execute("runuser -u cockpit-wsinstance-socket -- sh -ec 'RC=1; for i in `seq 120`; do "
                   "  echo -n $i | nc %s -U /run/cockpit/wsinstance/https-factory.sock;"
-                  "  curl --silent --head --max-time 5 --unix /run/cockpit/wsinstance/https@$i.sock http://dummy > /dev/null || RC=0; "
-                  "done; exit $RC' cockpit-ws" % n_opt)
+                  "  curl --silent --head --max-time 5 --unix-socket /run/cockpit/wsinstance/https@$i.sock http://dummy > /dev/null || RC=0; "
+                  "done; exit $RC'" % n_opt)
 
         for type_ in ["socket", "service"]:
             active = int(m.execute("systemctl --no-legend list-units -t %s --state=active "
@@ -315,8 +336,13 @@ class TestConnection(MachineCase):
         self.assertGreater(failed, 0)
         self.assertLess(failed, 75)  # services and sockets
 
-        self.allow_journal_messages(".*cockpit-ws.*dumped core.*")
+        # this can kill ws at all kinds of sensitive moments, often in thread pool code; ignore all of its complaints
+        self.allow_journal_messages(".*cockpit-ws.*")
+        self.allow_journal_messages(".*GLib-GIO.*")
         self.allow_journal_messages(".*Error creating thread: Resource temporarily unavailable.*")
+        self.allow_journal_messages(".*Failed to check for ssh: Failed to fork.*")
+        # annoying line splits with glib messages in journal
+        self.allow_journal_messages(r"\*\*")
 
         # initial instance still works
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --show-error -k --head https://127.0.0.1:9090"))
@@ -324,63 +350,121 @@ class TestConnection(MachineCase):
         # can launch new instances after freeing up some old ones
         m.execute("systemctl stop cockpit-wsinstance-https@30 cockpit-wsinstance-https@31 cockpit-wsinstance-https@32")
         m.execute(f"echo -n new | nc {n_opt} -U /run/cockpit/wsinstance/https-factory.sock")
-        out = m.execute("curl --silent --show-error --head --unix /run/cockpit/wsinstance/https@new.sock http://dummy")
+        out = m.execute("curl --silent --show-error --head --unix-socket /run/cockpit/wsinstance/https@new.sock http://dummy")
         self.assertIn("HTTP/1.1 200 OK", out)
 
-    @skipBrowser("Firefox needs proper cert and CA", "firefox")
+    @testlib.nondestructive
+    @testlib.skipBeiboot("beiboot doesn't have certs on the host")
     def testTls(self):
         m = self.machine
         b = self.browser
 
-        # Start Cockpit with TLS
+        def check_tls():
+            m.start_cockpit(tls=True)
+
+            # A normal TLS connection works
+            output = m.execute('openssl s_client -connect 172.27.0.15:9090 2>&1')
+            m.message(output)
+            self.assertIn("DONE", output)
+
+            # c-tls respects crypto-policy: newer Fedora-like OSes use hybrid PQC+EC key exchange by default
+            if (m.image.startswith(("fedora", "rhel", "centos")) and
+                not m.image.startswith(("rhel-9", "centos-9"))):
+                self.assertIn("Negotiated TLS1.3 group: X25519MLKEM", output)
+            else:
+                self.assertNotIn("Negotiated TLS1.3 group", output)
+
+            # has proper keyUsage and SAN (both with sscg and with self-signed)
+            output = m.execute("openssl s_client -showcerts -connect 172.27.0.15:9090 |"
+                               "openssl x509 -noout -ext keyUsage,extendedKeyUsage,subjectAltName")
+            # keyUsage
+            self.assertIn("Digital Signature", output)
+            self.assertIn("Key Encipherment", output)
+            # extendedKeyUsage
+            self.assertIn("TLS Web Server Authentication", output)
+            # SAN
+            self.assertIn("IP Address:127.0.0.1", output)
+            self.assertIn("DNS:localhost", output)
+
+            # SSLv3 should not work
+            output = m.execute('openssl s_client -connect 172.27.0.15:9090 -ssl3 2>&1 || true')
+            self.assertNotIn("DONE", output)
+
+            # Some operating systems fail SSL3 on the server side
+            self.assertRegex(output, "Secure Renegotiation IS NOT supported|"
+                                     "ssl handshake failure|"
+                                     "[uU]nknown option.* -ssl3|"
+                                     "null ssl method passed|"
+                                     "wrong version number")
+
+            # RC4 should not work
+            output = m.execute('! openssl s_client -connect 172.27.0.15:9090 -tls1_2 -cipher RC4 2>&1')
+            self.assertNotIn("DONE", output)
+            self.assertRegex(
+                output, r"no cipher match|no ciphers available|ssl handshake failure|Cipher is \(NONE\)")
+
+            # fails with useful error message with broken certs/keys
+            if not m.ostree_image:  # not using systemd unit
+                def check_fail(expected: list[str]):
+                    m.start_cockpit(tls=True)
+                    m.execute('! openssl s_client -connect 172.27.0.15:9090 2>&1')
+                    out = m.execute("! systemctl status cockpit.service")
+                    self.assertIn("failed", out)
+                    for s in expected:
+                        self.assertIn(s, out)
+
+                # missing key
+                orig_key = m.execute("cat /etc/cockpit/ws-certs.d/0-self-signed.key")
+                m.execute("mv /etc/cockpit/ws-certs.d/0-self-signed.key /etc/cockpit/ws-certs.d/key.bak")
+                check_fail(["0-self-signed.key", "No such file or directory"])
+                # broken key
+                m.write("/etc/cockpit/ws-certs.d/0-self-signed.key", "-----BEGIN PRIVATE KEY-----\nnope")
+                check_fail(["/etc/cockpit/ws-certs.d/0-self-signed.cert/.key", "decoding error"])
+                m.execute("mv /etc/cockpit/ws-certs.d/key.bak /etc/cockpit/ws-certs.d/0-self-signed.key")
+                # missing cert; does not stomp over the existing key
+                m.execute("rm /etc/cockpit/ws-certs.d/0-self-signed.cert")
+                check_fail(["Found 0-self-signed.key but no 0-self-signed.cert", "Please remove the key file first"])
+                self.assertEqual(m.execute("cat /etc/cockpit/ws-certs.d/0-self-signed.key"), orig_key)
+                # broken cert
+                m.write("/etc/cockpit/ws-certs.d/0-self-signed.cert", "-----BEGIN CERTIFICATE-----\nnope")
+                check_fail(["/etc/cockpit/ws-certs.d/0-self-signed.cert/.key", "header error"])
+
+        # force cert regeneration: sscg by default
+        m.execute("rm -f /etc/cockpit/ws-certs.d/*")
+        check_tls()
+
+        # direct openssl fallback
+        m.stop_cockpit()
+        m.execute("rm -f /etc/cockpit/ws-certs.d/*")
+        try:
+            sscg = m.execute("command -v sscg").strip()
+        except subprocess.CalledProcessError:
+            # some images (Arch/Fedora CoreOS) don't have sscg; in that case the above already tested direct openssl
+            pass
+        else:
+            try:
+                m.execute(f"mount -o bind /dev/null {sscg}")
+                check_tls()
+            finally:
+                m.execute(f"umount {sscg}")
+
+        # gets along with missing directory
+        m.execute("rm -r /etc/cockpit/ws-certs.d")
         m.start_cockpit(tls=True)
-
-        # A normal TLS connection works
-        output = m.execute('openssl s_client -connect 172.27.0.15:9090 2>&1')
-        m.message(output)
-        self.assertIn("DONE", output)
-
-        # has proper keyUsage and SAN (both with sscg and with self-signed)
-        output = m.execute("openssl s_client -showcerts -connect 172.27.0.15:9090 |"
-                           "openssl x509 -noout -ext keyUsage,extendedKeyUsage,subjectAltName")
-        # keyUsage
-        self.assertIn("Digital Signature", output)
-        self.assertIn("Key Encipherment", output)
-        # extendedKeyUsage
-        self.assertIn("TLS Web Server Authentication", output)
-        # SAN
-        self.assertIn("IP Address:127.0.0.1", output)
-        self.assertIn("DNS:localhost", output)
-
-        # SSLv3 should not work
-        output = m.execute('openssl s_client -connect 172.27.0.15:9090 -ssl3 2>&1 || true')
-        self.assertNotIn("DONE", output)
-
-        # Some operating systems fail SSL3 on the server side
-        self.assertRegex(output, "Secure Renegotiation IS NOT supported|"
-                         "ssl handshake failure|"
-                         "[uU]nknown option.* -ssl3|"
-                         "null ssl method passed|"
-                         "wrong version number")
-
-        # RC4 should not work
-        output = m.execute('! openssl s_client -connect 172.27.0.15:9090 -tls1_2 -cipher RC4 2>&1')
-        self.assertNotIn("DONE", output)
-        self.assertRegex(
-            output, r"no cipher match|no ciphers available|ssl handshake failure|Cipher is \(NONE\)")
+        self.assertIn("HTTP/1.1 200 OK", m.execute("curl -k --head https://127.0.0.1:9090"))
 
         # get along with read-only config directory, as long as certificate exists
-        # this does not work on coreos as the user/group IDs are not mapped correctly
-        if not m.ostree_image:
+        if not m.ws_container:
             m.stop_cockpit()
-            m.execute("cp -a /etc/cockpit /tmp; mount -o bind -r /tmp/cockpit /etc/cockpit")
-            m.start_cockpit(tls=True)
-            self.assertIn("HTTP/1.1 200 OK", m.execute("curl -k --head https://127.0.0.1:9090"))
-            m.execute("umount /etc/cockpit")
+            try:
+                m.execute("mount -o bind -r /etc/cockpit /etc/cockpit")
+                m.start_cockpit(tls=True)
+                self.assertIn("HTTP/1.1 200 OK", m.execute("curl -k --head https://127.0.0.1:9090"))
+            finally:
+                m.execute("umount /etc/cockpit")
 
-        # Install a certificate chain, and make it accessible for cockpit
+        # Install a certificate chain
         m.upload(["verify/files/cert-chain.cert", "verify/files/cert-chain.key"], "/etc/cockpit/ws-certs.d")
-        m.execute("cd /etc/cockpit/ws-certs.d; chgrp cockpit-ws cert-chain.key; ! selinuxenabled || chcon --type etc_t cert-chain.cert cert-chain.key")
 
         def check_cert_chain():
             # This should also reset the file context
@@ -397,18 +481,18 @@ class TestConnection(MachineCase):
         check_cert_chain()
 
         # backwards compat: merged cert+key file also still works with cockpit-tls (but not any more with cockpit-ws/container)
-        if not m.ostree_image:
+        if not m.ws_container:
             m.execute("""cat /etc/cockpit/ws-certs.d/cert-chain.key >> /etc/cockpit/ws-certs.d/cert-chain.crt
                          chmod 640 /etc/cockpit/ws-certs.d/cert-chain.crt
-                         chown root:cockpit-ws /etc/cockpit/ws-certs.d/cert-chain.crt
                          rm /etc/cockpit/ws-certs.d/cert-chain.key""")
             check_cert_chain()
 
         # certmonger generated certificate; asciibetically later than the above
         # not all images have certmonger
-        if m.image not in ["debian-stable", "debian-testing", "fedora-coreos", "arch"]:
+        if m.image not in ["fedora-coreos", "arch", "centos-9-bootc"]:
             hostname = m.execute("hostname --fqdn").strip()
             m.execute(f"getcert request -f /etc/cockpit/ws-certs.d/monger.cert -k /etc/cockpit/ws-certs.d/monger.key -D {hostname} --ca=local --wait")
+            self.addCleanup(m.execute, "getcert stop-tracking -f /etc/cockpit/ws-certs.d/monger.cert")
             # cert generation succeeded, and it is being tracked
             self.assertIn("MONITORING", m.execute("getcert list"))
             self.assertIn("/etc/cockpit/ws-certs.d/monger.cert",
@@ -416,25 +500,49 @@ class TestConnection(MachineCase):
             m.restart_cockpit()
             output = m.execute('openssl s_client -connect 172.27.0.15:9090 2>&1')
             self.assertIn("DONE", output)
-            self.assertRegex(output, f"s:/?CN *= {hostname}")
-            self.assertRegex(output, "i:/?CN *= Local Signing Authority.*")
+            self.assertRegex(output, f"CN.*=.*{hostname}")
+            self.assertRegex(output, "i:/?CN.*=.*Local Signing Authority.*")
 
         # login handler: correct password
         m.execute("curl -k -c cockpit.jar -s --head --header 'Authorization: Basic {}' https://127.0.0.1:9090/cockpit/login".format(
             base64.b64encode(b"admin:foobar").decode(), ))
         headers = m.execute("curl -k --head -b cockpit.jar -s https://127.0.0.1:9090/")
-        self.assertIn(
-            "default-src 'self' https://127.0.0.1:9090; connect-src 'self' https://127.0.0.1:9090 wss://127.0.0.1:9090", headers)
-        self.assertIn("Access-Control-Allow-Origin: https://127.0.0.1:9090", headers)
+
+        # https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy/connect-src
+        #
+        #    Note: connect-src 'self' does not resolve to websocket
+        #    schemes in all browsers, more info in this issue.
+        #
+        # https://github.com/w3c/webappsec-csp/issues/7
+        #
+        # Make sure we send the explicit `wss://` item until we're absolutely
+        # sure about the browser support situation for `connect-src 'self';`.
+        self.assertIn("wss://127.0.0.1:9090", headers)
+
+        # We want to make sure we're *not* sending any CORS headers.
+        CORS_HEADERS = [
+            # https://en.wikipedia.org/wiki/Cross-origin_resource_sharing#Response_headers
+            'Access-Control-Allow-Credentials',
+            'Access-Control-Expose-Headers',
+            'Access-Control-Max-Age',
+            'Access-Control-Allow-Methods',
+            'Access-Control-Allow-Headers',
+        ]
+        for cors_header in CORS_HEADERS:
+            self.assertNotIn(cors_header, headers)
+
         # CORP and Frame-Options are also set for dynamic paths
         self.assertIn("Cross-Origin-Resource-Policy: same-origin", headers)
         self.assertIn("X-Frame-Options: sameorigin", headers)
+
+        # IPv6 connection
+        self.assertIn("HTTP/1.1 200 OK", m.execute("curl -6 --head http://[::1]:9090"))
+        self.assertIn("HTTP/1.1 200 OK", m.execute("curl -6 -k --head https://[::1]:9090"))
 
         self.allow_journal_messages(
             ".*Peer failed to perform TLS handshake",
             ".*Peer sent fatal TLS alert:.*",
             ".*invalid base64 data in Basic header",
-            "Received unexpected TLS connection and no certificate was configured",
             ".*Error performing TLS handshake: No supported cipher suites have been found.",
             ".*Error performing TLS handshake: Could not negotiate a supported cipher suite.")
 
@@ -442,20 +550,19 @@ class TestConnection(MachineCase):
         m.upload(["../tools/debian/tests/smoke"], "/tmp")
         m.execute("/tmp/smoke")
 
-        b.ignore_ssl_certificate_errors(True)
         self.login_and_go("/system", tls=True)
         cookie = b.cookie("cockpit")
         # cookie should be marked as secure
         self.assertTrue(cookie["httpOnly"])
         self.assertTrue(cookie["secure"])
-        self.assertEqual(cookie["sameSite"], "Strict")
+        self.assertEqual(cookie["sameSite"], "strict")
         # same after logout
         b.logout()
         cookie = b.cookie("cockpit")
         self.assertEqual(cookie["value"], "deleted")
         self.assertTrue(cookie["httpOnly"])
         self.assertTrue(cookie["secure"])
-        self.assertEqual(cookie["sameSite"], "Strict")
+        self.assertEqual(cookie["sameSite"], "strict")
 
         # http on localhost should not redirect to https
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --head http://127.0.0.1:9090"))
@@ -464,36 +571,166 @@ class TestConnection(MachineCase):
         self.assertIn("HTTP/1.1 301 Moved Permanently", output)
         self.assertIn("Location: https://172.27.0.15:9090/", output)
         # enable AllowUnencrypted, this disables redirect
-        m.execute('mkdir -p /etc/cockpit/ && echo "[WebService]\nAllowUnencrypted=true" > /etc/cockpit/cockpit.conf')
+        m.write("/etc/cockpit/cockpit.conf", "[WebService]\nAllowUnencrypted=true")
         m.restart_cockpit()
         # now it should not redirect
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --head http://127.0.0.1:9090"))
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --head http://172.27.0.15:9090"))
 
-    @nondestructive
+    @testlib.nondestructive
+    @testlib.skipWsContainer("ws container doesn't have certs on the host")
+    @testlib.skipImage("no PQC support", "arch", "debian*", "ubuntu*", "rhel-9*", "centos-9*")
+    def testPQC(self):
+        m = self.machine
+        b = self.browser
+
+        # note: deploying this is NOT RECOMMENDED! Production systems should use a hybrid PQC + EC certificate,
+        # but that is not specified/supported yet as of Jan 2026.
+        # See https://issues.redhat.com/browse/RHELMISC-11973
+        m.execute("sscg --key-type=mldsa --cert-key-file /etc/cockpit/ws-certs.d/mldsa.key "
+                  "--cert-file /etc/cockpit/ws-certs.d/mldsa.crt "
+                  "--ca-file /etc/cockpit/ws-certs.d/mldsa-ca.crt "
+                  "--subject-alt-name localhost "
+                  "--subject-alt-name IP:172.27.0.15 "
+                  "--subject-alt-name IP:127.0.0.2")
+
+        m.start_cockpit(tls=True)
+
+        # Check PQC signature and KEX with curl, can't do that with browser (no API)
+        output = m.execute('openssl s_client -CAfile /etc/cockpit/ws-certs.d/mldsa-ca.crt -connect 172.27.0.15:9090 2>&1')
+        self.assertIn("DONE", output)
+        self.assertIn("Peer signature type: mldsa44", output)
+        self.assertIn("Negotiated TLS1.3 group: X25519MLKEM", output)
+
+        # TODO: this does not currently work with Firefox, Firefox doesn't accept MLKEM certificates
+        # see discussion in https://issues.redhat.com/browse/RHELMISC-11973
+        if b.browser == "firefox":
+            self.assertRaises(testlib.Error, self.login_and_go, "/system", tls=True)
+            self.allow_journal_messages(".*gnutls_handshake failed: No supported cipher suites.*")
+        else:
+            self.login_and_go("/system", tls=True)
+            b.wait_visible("#overview")
+
+    @testlib.nondestructive
     def testConfigOrigins(self):
         m = self.machine
-        m.execute(
-            'mkdir -p /etc/cockpit/ && echo "[WebService]\nOrigins = http://other-origin:9090 http://localhost:9090" > /etc/cockpit/cockpit.conf')
-        m.start_cockpit()
+
+        # Test default behavior without explicit Origins= configuration
+
         headers = {
             'Connection': 'Upgrade',
             'Upgrade': 'websocket',
             'Host': 'localhost:9090',
-            'Origin': 'http://other-origin:9090',
             'Sec-Websocket-Key': '3sc2c9IzwRUc3BlSIYwtSA==',
-            'Sec-Websocket-Version': 13
+            'Sec-Websocket-Version': "13"
         }
+
+        # https connection tests
+        m.start_cockpit(tls=True)
+
+        # good: https:// origin on https connection
+        headers['Origin'] = "https://localhost:9090"
+        output = m.curl('-f', '-N', '-k', 'https://localhost:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # bad: http:// origin on https connection
+        headers['Origin'] = "http://localhost:9090"
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.curl('-f', '-N', '-k', 'https://localhost:9090/cockpit/socket', headers=headers)
+        self.allow_journal_messages("received request from bad Origin: .*")
+
+        # good: https:// origin on https connection with IPv4
+        headers['Host'] = '127.0.0.1:9090'
+        headers['Origin'] = "https://127.0.0.1:9090"
+        output = m.curl('-f', '-N', '-k', 'https://127.0.0.1:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # bad: http:// origin on https connection with IPv4
+        headers['Origin'] = "http://127.0.0.1:9090"
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.curl('-f', '-N', '-k', 'https://127.0.0.1:9090/cockpit/socket', headers=headers)
+
+        # good: https:// origin on https connection with IPv6
+        headers['Host'] = '[::1]:9090'
+        headers['Origin'] = "https://[::1]:9090"
+        output = m.curl('-f', '-N', '-k', '-6', 'https://[::1]:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # bad: http:// origin on https connection with IPv6
+        headers['Origin'] = "http://[::1]:9090"
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.curl('-f', '-N', '-k', '-6', 'https://[::1]:9090/cockpit/socket', headers=headers)
+
+        # http connection tests
+        m.stop_cockpit()
+        m.start_cockpit(tls=False)
+
+        # good: http:// origin on http connection
+        headers['Host'] = 'localhost:9090'
+        headers['Origin'] = "http://localhost:9090"
         output = m.curl('-f', '-N', 'http://localhost:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # bad: https:// origin on http connection
+        headers['Origin'] = "https://localhost:9090"
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.curl('-f', '-N', 'http://localhost:9090/cockpit/socket', headers=headers)
+
+        self.allow_journal_messages("Received invalid handshake request from the client")
+
+        # good: http:// origin on http connection with IPv4
+        headers['Host'] = '127.0.0.1:9090'
+        headers['Origin'] = "http://127.0.0.1:9090"
+        output = m.curl('-f', '-N', 'http://127.0.0.1:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # bad: https:// origin on http connection with IPv4
+        headers['Origin'] = "https://127.0.0.1:9090"
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.curl('-f', '-N', 'http://127.0.0.1:9090/cockpit/socket', headers=headers)
+
+        # good: http:// origin on http connection with IPv6
+        headers['Host'] = '[::1]:9090'
+        headers['Origin'] = "http://[::1]:9090"
+        output = m.curl('-f', '-N', '-6', 'http://[::1]:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # bad: https:// origin on http connection with IPv6
+        headers['Origin'] = "https://[::1]:9090"
+        with self.assertRaises(subprocess.CalledProcessError):
+            m.curl('-f', '-N', '-6', 'http://[::1]:9090/cockpit/socket', headers=headers)
+
+        # Test explicit Origins= configuration; IPv6 address requires escaping due to fnmatch()
+
+        m.stop_cockpit()
+        m.write("/etc/cockpit/cockpit.conf",
+                r"""[WebService]
+                Origins = http://origin-one:9090 http://localhost:9090 http://*.origin-two:9090 http://\[::1\]:*
+                """)
+        m.start_cockpit()
+        headers['Origin'] = 'http://origin-one:9090'
+        output = m.curl('-f', '-N', 'http://localhost:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
+        # Test wildcard functionality of Origin Matching
+        headers['Origin'] = "http://wildcard.origin-two:9090"
+        output = m.curl('-f', '-N', 'http://localhost:9090/socket', headers=headers)
         self.assertIn('"no-session"', output)
 
         # The socket should also answer at /socket
         output = m.curl('-f', '-N', 'http://localhost:9090/socket', headers=headers)
         self.assertIn('"no-session"', output)
 
+        # Test IPv6 wildcard pattern (escaped brackets, wildcard port)
+        headers['Host'] = '[::1]:9090'
+        headers['Origin'] = "http://[::1]:9090"
+        output = m.curl('-f', '-N', '-6', 'http://[::1]:9090/cockpit/socket', headers=headers)
+        self.assertIn('"no-session"', output)
+
         self.allow_journal_messages('peer did not close io when expected')
 
-    @skipImage("OSTree doesn't have cockpit-ws", "fedora-coreos")
+    @testlib.skipWsContainer("cockpit/ws doesn't have certs on the host")
+    @testlib.nondestructive
     def test100YearsCert(self):
         m = self.machine
 
@@ -502,8 +739,8 @@ class TestConnection(MachineCase):
         ensure = f'{self.libexecdir}/cockpit-certificate-ensure'
 
         # Ensure things are as we expect them to be
+        m.execute('rm -f /etc/cockpit/ws-certs.d/*')
         m.execute(f'grep DAYS=395 {helper}')
-        m.execute(f'test ! -e {selfsign}')
 
         # Generate a 100 years expiry certificate
         self.sed_file('s/DAYS=395/DAYS=36500/', helper)
@@ -514,7 +751,7 @@ class TestConnection(MachineCase):
         # annoying due to the date format OpenSSL uses (which Python can't
         # trivially parse) and the question of locales
         expires = m.execute(f'date -d "$(openssl x509 -enddate -noout < {selfsign} | cut -f2 -d=)" +%s')
-        self.assertTrue(int(expires) > time.time() + 99 * 365 * 24 * 60 * 60)
+        self.assertGreater(int(expires), time.time() + 99 * 365 * 24 * 60 * 60)
 
         # Put things back: avoid problematic multiple invocations of .sed_file()
         m.execute(f'sed -i s/DAYS=36500/DAYS=395/ {helper}')
@@ -529,7 +766,7 @@ class TestConnection(MachineCase):
         # Check that the expiry is less than 420 days
         # See https://github.com/sgallagher/sscg/pull/28 for why 420
         expires = m.execute(f'date -d "$(openssl x509 -enddate -noout < {selfsign} | cut -f2 -d=)" +%s')
-        self.assertTrue(int(expires) < time.time() + 420 * 24 * 60 * 60)
+        self.assertLess(int(expires), time.time() + 420 * 24 * 60 * 60)
 
         # Run ensure again and make sure we *don't* get a new certificate
         m.execute('touch /tmp/timestamp')
@@ -537,42 +774,49 @@ class TestConnection(MachineCase):
         m.execute(f'test ! {selfsign} -nt /tmp/timestamp')
         m.execute('rm /tmp/timestamp')
 
-    @skipImage("OSTree doesn't use systemd units", "fedora-coreos")
+    @testlib.skipWsContainer("cockpit/ws doesn't use systemd units")
+    @testlib.nondestructive
     def testSocket(self):
         m = self.machine
 
         # non-admin user
-        m.execute("useradd user")
+        m.execute("useradd bob")
 
-        # enable no-password login for 'admin' and 'user'
+        # enable no-password login for 'admin' and 'bob'
         m.execute("passwd -d admin")
-        m.execute("passwd -d user")
+        m.execute("passwd -d bob")
 
-        self.sed_file('$ a\\\nPermitEmptyPasswords yes', '/etc/ssh/sshd_config',
-                      'systemctl restart sshd.service')
+        if "opensuse" in m.image:
+            self.write_file("/etc/ssh/sshd_config", "PermitEmptyPasswords yes")
+            m.execute(self.restart_sshd)
+        else:
+            self.sed_file('$ a\\\nPermitEmptyPasswords yes', '/etc/ssh/sshd_config', self.restart_sshd)
 
-        def assertInOrNot(string, result, expected):
+        def assertInOrNot(string: str, result: str, *, expected: bool) -> None:
             if expected:
                 self.assertIn(string, result)
             else:
                 self.assertNotIn(string, result)
 
-        def checkMotdForUser(string, user, expected):
+        def checkMotdForUser(string: str, user: str, *, expected: bool) -> None:
             result = m.execute(f"ssh -o StrictHostKeyChecking=no -n {user}@localhost")
-            assertInOrNot(string, result, expected)
+            assertInOrNot(string, result, expected=expected)
 
-        def checkMotdContent(string, expected=True):
+        def checkMotdContent(string: str, *, expected: bool = True) -> None:
             # Needs https://github.com/linux-pam/linux-pam/pull/292 (or PAM 1.5.0)
-            old_pam = (m.image in ['centos-8-stream', 'debian-stable', 'debian-testing', 'ubuntu-2004', 'ubuntu-stable', 'rhel-8-4', 'rhel-8-5', 'rhel-8-6'])
+            old_pam = m.image.startswith('rhel-8-')
 
             # check issue (should be exactly the same as motd)
-            assertInOrNot(string, m.execute("cat /etc/issue.d/cockpit.issue"), expected)
+            assertInOrNot(string, m.execute("cat /etc/issue.d/cockpit.issue"), expected=expected)
 
-            # check motd as 'root' (via cat) and 'admin' and 'user' (via ssh)
-            assertInOrNot(string, m.execute("cat /etc/motd.d/cockpit"), expected)
-            checkMotdForUser(string, expected=expected, user='admin')
-            checkMotdForUser(string, expected=old_pam and expected or False, user='user')
+            # check motd as 'root' (via cat) and 'admin' and 'bob' (via ssh)
+            assertInOrNot(string, m.execute("cat /etc/motd.d/cockpit"), expected=expected)
+            # opensuse has permissions that block non root users from reading /etc/issue.d and motd.d
+            if "opensuse" not in m.image:
+                checkMotdForUser(string, expected=expected, user='admin')
+                checkMotdForUser(string, expected=old_pam and expected, user='bob')
 
+        m.stop_cockpit()
         checkMotdContent('systemctl')
         checkMotdContent(':9090/', expected=False)
         m.start_cockpit()
@@ -581,10 +825,11 @@ class TestConnection(MachineCase):
         checkMotdContent('systemctl', expected=False)
         m.execute("systemctl stop cockpit.socket")
 
-        # Change port according to documentation: https://cockpit-project.org/guide/latest/listen.html
+        # Change port according to documentation: https://docs.cockpit-project.org/cockpit-guide/latest/guide/listen.html
         m.execute('! selinuxenabled || semanage port -m -t websm_port_t -p tcp 443')
-        m.execute(
-            'mkdir -p /etc/systemd/system/cockpit.socket.d/ && printf "[Socket]\nListenStream=\nListenStream=/run/cockpit/sock\nListenStream=443" > /etc/systemd/system/cockpit.socket.d/listen.conf')
+        self.write_file("/etc/systemd/system/cockpit.socket.d/listen.conf",
+                        "[Socket]\nListenStream=\nListenStream=/run/cockpit/sock\nListenStream=443",
+                        post_restore_action="systemctl stop cockpit.socket; systemctl daemon-reload")
 
         checkMotdContent('systemctl')
         checkMotdContent(':9090/', expected=False)
@@ -597,33 +842,37 @@ class TestConnection(MachineCase):
 
         output = m.execute('curl -k https://localhost 2>&1 || true')
         self.assertIn('Loading...', output)
-        output = m.execute('curl -k --unix /run/cockpit/sock https://dummy 2>&1 || true')
+        output = m.execute('curl -k --unix-socket /run/cockpit/sock https://dummy 2>&1 || true')
         self.assertIn('Loading...', output)
 
-        output = m.execute('curl -k https://localhost:9090 2>&1 || true')
-        self.assertIn('Connection refused', output)
+        output = m.execute('curl -k https://localhost:9090 2>/dev/null || echo $?')
+        self.assertIn('7', output.strip())
 
         self.allow_journal_messages(".*Peer failed to perform TLS handshake")
 
-    @skipImage("Can't remove/upgrade packages on OSTree", "fedora-coreos")
+    @testlib.skipWsContainer("no cockpit-ws package with cockpit/ws container")
     def testWsPackage(self):
         m = self.machine
+
+        # On RHEL-8 SSH allows password root login by default, so Cockpit does too.
+        ROOT_LOGIN_ENABLED = ['rhel-8']
+        root_login_disallowed = not any(m.image.startswith(img) for img in ROOT_LOGIN_ENABLED)
 
         if m.image.startswith("debian") or m.image.startswith("ubuntu"):
             # clean up debug symbols, they get in the way of upgrading
             m.execute("dpkg --purge cockpit-ws-dbgsym")
         elif m.image.startswith("rhel"):
-            # subscription-manager-cockpit depends on cockpit-ws
-            m.execute("rpm --erase subscription-manager-cockpit")
+            # subscription-manager-cockpit depends on cockpit-ws, and cockpit.rpm metapackage depends on sub-man on RHEL
+            m.execute("rpm --erase cockpit subscription-manager-cockpit")
 
         def install():
             if m.image.startswith("debian") or m.image.startswith("ubuntu"):
-                m.execute("dpkg --install /var/tmp/build-results/cockpit-ws_*.deb")
+                m.execute("dpkg --install /var/tmp/build/cockpit-ws_*.deb")
             elif m.image == "arch":
-                m.execute("pacman -U --noconfirm /var/tmp/build-results/cockpit-*.pkg.tar.zst")
+                m.execute("pacman -U --noconfirm /var/tmp/build/cockpit-*.pkg.tar.zst")
             else:
                 m.execute("if rpm -q cockpit-ws; then rpm --verify cockpit-ws; fi")
-                m.execute("rpm --upgrade --force /var/tmp/build-results/cockpit-ws-*.rpm")
+                m.execute("rpm --upgrade --force --nosignature /var/tmp/build/cockpit-ws-*.rpm")
                 m.execute("rpm --verify cockpit-ws")
 
         def remove():
@@ -631,17 +880,29 @@ class TestConnection(MachineCase):
                 m.execute("dpkg --purge cockpit cockpit-ws")
             elif m.image == "arch":
                 m.execute("pacman -Rdd --noconfirm cockpit")
+            elif m.image.startswith("rhel"):
+                m.execute("rpm --erase cockpit-ws")
             else:
                 m.execute("rpm --erase cockpit cockpit-ws")
 
-        # upgrade from distro version (our images have cockpit-ws preinstalled) sets up dynamic motd/issue symlink
+        # clean install sets up dynamic motd/issue symlink and pam disallowed users.
         self.assertIn('Activate the web console', m.execute("cat /etc/motd.d/cockpit"))
         self.assertIn('Activate the web console', m.execute("cat /etc/issue.d/cockpit.issue"))
+        if root_login_disallowed:
+            self.assertIn('root', m.execute("cat /etc/cockpit/disallowed-users"))
+        # remove disallowed-users to simulate an upgrade where we did not have this file yet.
+        m.execute("rm /etc/cockpit/disallowed-users")
 
         # package upgrade keeps them
         install()
         self.assertIn('Activate the web console', m.execute("cat /etc/motd.d/cockpit"))
         self.assertIn('Activate the web console', m.execute("cat /etc/issue.d/cockpit.issue"))
+        # disallowed-users should not exists now as this is an upgrade, except on Arch
+        if m.image != "arch":
+            m.execute("test ! -e /etc/cockpit/disallowed-users")
+            m.execute("echo 'root' > /etc/cockpit/disallowed-users")
+        else:
+            m.execute("test -e /etc/cockpit/disallowed-users")
 
         # HACK: On Arch Linux the symlink is overwritten, bug?
         if m.image != "arch":
@@ -655,15 +916,18 @@ class TestConnection(MachineCase):
         remove()
         m.execute("test ! -e /etc/motd.d/cockpit")
         m.execute("test ! -e /etc/issue.d/cockpit.issue")
+        m.execute("test ! -e /etc/cockpit/disallowed-users")
 
         # fresh install (most of our test images have cockpit-ws preinstalled, so the first test above does not cover that)
         install()
         # verify that we installed relative links in the new package
-        self.assertEqual(m.execute("readlink /etc/motd.d/cockpit").strip(), "../../run/cockpit/motd")
-        self.assertEqual(m.execute("readlink /etc/issue.d/cockpit.issue").strip(), "../../run/cockpit/motd")
+        self.assertEqual(m.execute("readlink /etc/motd.d/cockpit").strip(), "../../run/cockpit/issue")
+        self.assertEqual(m.execute("readlink /etc/issue.d/cockpit.issue").strip(), "../../run/cockpit/issue")
+        if root_login_disallowed:
+            self.assertIn('root', m.execute("cat /etc/cockpit/disallowed-users"))
 
-    @skipImage("OSTree doesn't have cockpit-ws", "fedora-coreos")
-    @nondestructive
+    @testlib.skipWsContainer("no cockpit-ws binary with cockpit/ws container")
+    @testlib.nondestructive
     def testCommandline(self):
         m = self.machine
 
@@ -676,28 +940,37 @@ class TestConnection(MachineCase):
         self.assertIn('id="login"', m.curl('-k', 'https://localhost:9090/', headers=large_headers))
         m.stop_cockpit()
 
-        self.restore_dir("/etc/cockpit")
         m.execute("rm -f /etc/cockpit/ws-certs.d/* /etc/cockpit/cockpit.conf")
         m.write("/etc/cockpit/cockpit.conf", "[WebService]\nLoginTitle = A Custom Title\n")
 
-        m.execute(f"{self.libexecdir}/cockpit-certificate-ensure")
-        self.assertTrue(m.execute("ls /etc/cockpit/ws-certs.d/*"))
-
-        m.execute(f"{self.ws_executable} --port 9000 --address 127.0.0.1 0<&- &>/dev/null &")
+        pid = m.spawn(f"{self.ws_executable} --port 9000 --address 127.0.0.1", "cockpit-ws.log")
+        self.addCleanup(m.execute, f"kill {pid}")
 
         # The port may not be available immediately, so wait for it
-        wait(lambda: 'A Custom Title' in m.curl('-k', 'https://localhost:9000/'))
+        testlib.wait(lambda: 'A Custom Title' in m.curl('http://localhost:9000/'))
 
-        output = m.execute('curl -s -S -k https://172.27.0.15:9000/ 2>&1 || true')
-        self.assertIn('Connection refused', output)
+        # listens on localhost only
+        output = m.execute('curl -s -S http://172.27.0.15:9000/ 2>&1 || echo $?')
+        self.assertIn('7', output.strip())
 
-        # Large requests are processed correctly with plain HTTP
+        # Large requests are processed correctly
         self.assertIn('A Custom Title', m.curl('http://localhost:9000/', headers=large_headers))
 
-        # Large requests are processed correctly with TLS
-        self.assertIn('A Custom Title', m.curl('-k', 'https://localhost:9000/', headers=large_headers))
+        # unsupported HTTP method
+        self.assertIn("HTTP/1.1 405 Method Not Allowed",
+                      m.execute('curl -k --verbose -X PATCH http://localhost:9000/ 2>&1'))
 
-    @nondestructive
+        # no body with HEAD request
+        out = m.execute('curl -k --head http://localhost:9000/')
+        self.assertIn("HTTP/1.1 200", out)
+        self.assertNotIn("<html>", out)
+
+        # robots.txt from any directory and with/without TLS, and without auth
+        expected = "User-agent: *\nDisallow: /\n"
+        self.assertEqual(m.execute("curl http://localhost:9000/robots.txt"), expected)
+        self.assertEqual(m.execute("curl http://localhost:9000/somedir/robots.txt"), expected)
+
+    @testlib.nondestructive
     def testHeadRequest(self):
         m = self.machine
         m.start_cockpit()
@@ -734,19 +1007,15 @@ class TestConnection(MachineCase):
         headers = m.execute("curl -s --head http://172.27.0.15:9090/cockpit+123/channel/foo")
         self.assertIn("HTTP/1.1 404 Not Found\r\n", headers)
 
-    @skipImage("ssh root login not allowed", "fedora-coreos")
-    @nondestructive
-    def testFlowControl(self):
+    @testlib.skipWsContainer("ssh root login not allowed")
+    @testlib.skipBrowser("Chromium 133 does not survive large downloads, https://issues.chromium.org/issues/399131925",
+                         "chromium")
+    @testlib.nondestructive
+    def testFlowControlDownload(self):
         m = self.machine
         b = self.browser
 
-        self.login_and_go("/playground/speed", user="root")
-
-        # Check the speed playground page
-        b.switch_to_top()
-        b.go("/playground/speed")
-        b.enter_page("/playground/speed")
-
+        self.login_and_go("/playground/speed", user="root", enable_root_login=True)
         b.wait_text_not("#pid", "")
         pid = b.text("#pid")
 
@@ -761,44 +1030,77 @@ class TestConnection(MachineCase):
         # This fails when flow control is not present
         self.assertLess(rss, 250000)
 
-    @skipImage("OSTree doesn't have cockpit-ws", "fedora-coreos")
-    @nondestructive
+    @testlib.nondestructive
+    @testlib.skipBrowser("Chromium 133 does not survive large uploads, https://issues.chromium.org/issues/399131925",
+                         "chromium")
+    def testFlowControlUpload(self):
+        m = self.machine
+        b = self.browser
+
+        self.login_and_go("/playground/speed")
+        self.addCleanup(m.execute, "rm -f /tmp/spawninput")
+        b.click("#spawn-input")
+
+        b.wait_text_not("#speed", "")
+        with b.wait_timeout(60):
+            b.wait_text("#spawn-input-result", "success")
+
+        self.assertEqual(int(m.execute("stat -c %s /tmp/spawninput")), 65536000)
+        self.assertEqual(m.execute("tail -c10 /tmp/spawninput").strip(), "a" * 10)
+
+    @testlib.skipWsContainer("no cockpit-ws binary with cockpit/ws container")
+    @testlib.nondestructive
     def testLocalSession(self):
         m = self.machine
 
+        def check_session():
+            m.wait_for_cockpit_running('localhost', 9090)
+            b = self.browser
+            # session works directly, no login page
+            b.open("/")
+            b.wait_visible('#content')
+            b.enter_page("/system")
+            b.switch_to_top()
+
+            # disconnect browser, and wait past ws session timeout
+            b.kill()
+            time.sleep(17)  # cockpit_ws_service_idle plus a bit
+            self.browser = self.new_browser()
+            b = self.browser
+
+            # can start new session
+            b.open("/")
+            b.wait_visible('#content')
+
+            # shut it down, wait until it is gone
+            m.execute("pkill cockpit-ws; while pgrep -a cockpit-ws; do sleep 1; done")
+            b.wait_in_text(".curtains-ct", "Disconnected")
+
         # start ws with --local-session, let it spawn bridge; ensure that this works without /etc/cockpit/
-        m.spawn("su - -c 'G_MESSAGES_DEBUG=all XDG_CONFIG_DIRS=/usr/local %s -p 9999 -a 127.0.0.90 "
+        m.stop_cockpit()
+        m.spawn("su -l -c 'G_MESSAGES_DEBUG=all XDG_CONFIG_DIRS=/usr/local %s --no-tls "
                 "--local-session=cockpit-bridge' admin" % self.ws_executable,
                 "cockpit-ws-local")
-        m.wait_for_cockpit_running('127.0.0.90', 9999)
-        # System frame should work directly, no login page
-        out = m.execute("curl --compressed http://127.0.0.90:9999/cockpit/@localhost/system/index.html")
-        self.assertIn('id="overview"', out)
-
-        # shut it down, wait until it is gone
-        m.execute("pkill -ef cockpit-ws")
+        check_session()
 
         # start ws with --local-session and existing running bridge
-        script = '''#!/bin/bash -eu
+        self.write_file("/tmp/local.sh", f"""#!/bin/bash -eu
 coproc env G_MESSAGES_DEBUG=all cockpit-bridge
-G_MESSAGES_DEBUG=all XDG_CONFIG_DIRS=/usr/local %s -p 9999 -a 127.0.0.90 --local-session=- <&${COPROC[0]} >&${COPROC[1]}
-''' % self.ws_executable
-        m.execute(["tee", "/tmp/local.sh"], input=script)
-        self.addCleanup(m.execute, "rm /tmp/local.sh")
-        m.execute("chmod a+x /tmp/local.sh")
-        m.spawn("su - -c /tmp/local.sh admin", "local.sh")
-        m.wait_for_cockpit_running('127.0.0.90', 9999)
-
-        # System frame should work directly, no login page
-        out = m.execute("curl --compressed http://127.0.0.90:9999/cockpit/@localhost/system/index.html")
-        self.assertIn('id="overview"', out)
+export G_MESSAGES_DEBUG=all
+export XDG_CONFIG_DIRS=/usr/local
+{self.ws_executable} --no-tls --local-session=- <&${{COPROC[0]}} >&${{COPROC[1]}}
+""", perm="755")
+        m.spawn("su -l -c /tmp/local.sh admin", "local.sh")
+        check_session()
 
         self.allow_journal_messages("couldn't register polkit authentication agent.*")
 
-    @skipImage("OSTree doesn't have cockpit-ws", "fedora-coreos")
-    @skipImage("Kernel does not allow user namespaces", "debian-stable", "debian-testing")
+    @testlib.skipWsContainer("no cockpit-ws binary with cockpit/ws container")
+    @testlib.skipImage("Kernel does not allow user namespaces", "debian-*")
+    @testlib.nondestructive
     def testCockpitDesktop(self):
         m = self.machine
+        m.stop_cockpit()
 
         cases = [(['/cockpit/@localhost/system/index.html', 'system', 'system/index', 'system/'],
                   ['id="overview"']
@@ -820,7 +1122,7 @@ G_MESSAGES_DEBUG=all XDG_CONFIG_DIRS=/usr/local %s -p 9999 -a 127.0.0.90 --local
                  ]
 
         # prepare fake ssh target; to verify that we really use that, fake dashboard manifest
-        m.execute("""set -e; useradd test1
+        m.execute("""useradd test1
                   [ -f ~admin/.ssh/id_rsa ] || su -c "ssh-keygen -t rsa -N '' -f ~/.ssh/id_rsa" admin
                   mkdir -p ~test1/.ssh ~test1/.local/share/cockpit/dashboard
                   echo '{ "version": "42", "dashboard": { "index": { "label": "HACK" } } }' > ~test1/.local/share/cockpit/dashboard/manifest.json
@@ -833,25 +1135,25 @@ G_MESSAGES_DEBUG=all XDG_CONFIG_DIRS=/usr/local %s -p 9999 -a 127.0.0.90 --local
 
         for (pages, asserts) in cases:
             for page in pages:
-                m.execute(f'''su - -c 'BROWSER="curl --silent --compressed -o /tmp/out.html" {self.libexecdir}/cockpit-desktop {page}' admin''')
+                m.execute(f"""su -l -c 'BROWSER="curl --silent --compressed -o /tmp/out.html" {self.libexecdir}/cockpit-desktop {page}' admin""",
+                          timeout=10)
 
                 out = m.execute("cat /tmp/out.html")
                 for a in asserts:
                     self.assertIn(a, out)
 
-                # should clean up processes
-                self.assertEqual(m.execute("! pgrep -a cockpit-ws && ! pgrep -a cockpit-bridge"), "")
+                self.assertNoAdminProcessLeaks()
 
         # cockpit-desktop can start a privileged bridge through polkit
         # we don't have an agent, so just allow the privilege without interactive authentication
         if m.image == "arch":
-            m.write("/etc/polkit-1/rules.d/test.rules", r"""
+            self.write_file("/etc/polkit-1/rules.d/test.rules", r"""
 polkit.addRule(function(action, subject) {
     if (action.id == "org.cockpit-project.cockpit.root-bridge" && subject.user == "admin")
         return polkit.Result.YES;
 }); """)
         else:
-            m.write("/etc/polkit-1/localauthority/50-local.d/test.pkla", r"""
+            self.write_file("/etc/polkit-1/localauthority/50-local.d/test.pkla", r"""
 [Testing without an agent]
 Identity=unix-user:admin
 Action=org.cockpit-project.cockpit.root-bridge
@@ -859,23 +1161,25 @@ ResultAny=yes
 ResultInactive=yes
 ResultActive=yes""")
 
-        m.write(r"/tmp/browser.sh", """#!/bin/sh -e
+        self.write_file("/tmp/browser.sh", """#!/bin/sh -e
 curl --silent --compressed -o /tmp/out.html "$@"
 # wait until privileged bridge starts
-until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
+until pgrep -f '^(/usr/[^ ]+/[^ /]*python[^ /]* )?/usr/bin/cockpit-bridge'; do sleep 1; done
 """)
         m.execute("chmod 755 /tmp/browser.sh")
-        m.execute(f"su - -c 'BROWSER=/tmp/browser.sh {self.libexecdir}/cockpit-desktop system' admin")
+        m.execute(f"su -l -c 'BROWSER=/tmp/browser.sh {self.libexecdir}/cockpit-desktop system' admin", timeout=10)
         self.assertIn('id="overview"', m.execute("cat /tmp/out.html"))
+
+        self.assertNoAdminProcessLeaks()
 
         self.allow_journal_messages("couldn't register polkit authentication agent.*")
         self.allow_journal_messages("Refusing to render service to dead parents.")
         self.allow_journal_messages(".*No authentication agent found.*")
         self.allow_journal_messages(".*Peer failed to perform TLS handshake.*")
         self.allow_journal_messages(r".*cannot reauthorize identity\(s\): unix-user:.*")
-        self.allow_journal_messages("admin: Executing command .*COMMAND=/usr/bin/cockpit-bridge --privileged.*")
+        self.allow_journal_messages("admin: Executing command .*COMMAND=.*cockpit-bridge --privileged.*")
 
-    @skipBrowser("Firefox needs proper cert and CA", "firefox")
+    @testlib.skipBeiboot("test does not make sense in beiboot mode")
     def testReverseProxy(self):
         m = self.machine
         b = self.browser
@@ -883,7 +1187,7 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
         self.ostree_setup_ws()
 
         # set up a poor man's reverse TLS proxy with socat
-        m.upload(["../src/bridge/mock-server.crt", "../src/bridge/mock-server.key"], "/tmp")
+        m.upload(["../test/data/mock-server.crt", "../test/data/mock-server.key"], "/tmp")
         m.spawn("socat OPENSSL-LISTEN:9090,reuseaddr,fork,cert=/tmp/mock-server.crt,"
                 "key=/tmp/mock-server.key,verify=0 TCP:localhost:9099",
                 "socat-tls.log")
@@ -892,26 +1196,21 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
         m.spawn("socat TCP-LISTEN:9091,reuseaddr,fork TCP:localhost:9099", "socat.log")
 
         # ws with plain --no-tls should fail after login with mismatching Origin (expected http, got https)
-        m.spawn(f"su -s /bin/sh -c '{self.ws_executable} --no-tls -p 9099' cockpit-wsinstance",
+        m.execute("systemctl start cockpit-session.socket")
+        m.spawn(f"runuser -u cockpit-session-socket -- {self.ws_executable} --no-tls -p 9099",
                 "ws-notls.log")
         m.wait_for_cockpit_running(tls=True)
 
-        b.ignore_ssl_certificate_errors(True)
         b.open(f"https://{b.address}:{b.port}/system")
         b.wait_visible("#login")
         b.set_val("#login-user-input", "admin")
         b.set_val("#login-password-input", "foobar")
         b.click('#login-button')
-        b.expect_load()
 
-        def check_wss_log():
-            for log in self.browser.get_js_log():
-                if 'Error during WebSocket handshake: Unexpected response code: 403' in log:
-                    return True
-            return False
-        wait(check_wss_log)
+        b.wait_text(".early-failure .pf-v6-c-empty-state__title", "Connection failed")
+        b.wait_in_text(".early-failure ", "unexpected error while connecting to the machine")
 
-        wait(lambda: m.execute("grep 'received request from bad Origin' /var/log/ws-notls.log"))
+        testlib.wait(lambda: m.execute("grep 'received request from bad Origin' /var/log/ws-notls.log"))
 
         # sanity check: unencrypted http through SSL proxy does not work
         m.execute("! curl http://localhost:9090")
@@ -931,15 +1230,20 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
         self.allow_browser_errors("Error reading machine id")
 
         # ws with --for-tls-proxy accepts only https origins, thus should work
-        m.spawn(f"su -s /bin/sh -c '{self.ws_executable} --for-tls-proxy -p 9099 -a 127.0.0.1' cockpit-wsinstance",
+        m.spawn(f"runuser -u cockpit-session-socket -- {self.ws_executable} --for-tls-proxy -p 9099 -a 127.0.0.1",
                 "ws-fortlsproxy.log")
         m.wait_for_cockpit_running(tls=True)
-        b.open(f"https://{b.address}:{b.port}/system")
+        # Firefox does not handle connection interruptions well, retry once when opening fails.
+        try:
+            b.open(f"https://{b.address}:{b.port}/system")
+        except testlib.Error as exc:
+            if 'NS_ERROR' in str(exc):
+                b.open(f"https://{b.address}:{b.port}/system")
+
         b.wait_visible("#login")
         b.set_val("#login-user-input", "admin")
         b.set_val("#login-password-input", "foobar")
         b.click('#login-button')
-        b.expect_load()
         b.wait_visible('#content')
         b.enter_page("/system")
         # cookie should be marked as secure, as for the browser it's https
@@ -961,15 +1265,20 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://127.0.0.1:9091"))
         self.assertIn("HTTP/1.1 200 OK", m.execute("curl --silent --head http://172.27.0.15:9091"))
 
+    @testlib.nondestructive
+    @testlib.skipBeiboot("beiboot doesn't use systemd units")
     def testCaCert(self):
         m = self.machine
 
+        # force cert regeneration
+        m.execute("systemctl stop cockpit; rm -f /etc/cockpit/ws-certs.d/*")
         m.start_cockpit()
-        if not m.ostree_image:
+        if not m.ws_container:
             # Really start Cockpit to make sure it has generated all its certificates.
             m.execute("systemctl start cockpit")
 
         # Start without a CA certificate.
+        self.addCleanup(m.execute, "rm -f /etc/cockpit/ws-certs.d/0-self-signed-ca.pem")
         m.execute("rm -f /etc/cockpit/ws-certs.d/0-self-signed-ca.pem")
         m.execute("! curl -sfS http://localhost:9090/ca.cer")
 
@@ -977,8 +1286,8 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
         m.write("/etc/cockpit/ws-certs.d/0-self-signed-ca.pem", "FAKE CERT FOR TESTING\n")
         self.assertEqual(m.execute("curl -sfS http://localhost:9090/ca.cer"), "FAKE CERT FOR TESTING\n")
 
-    @nondestructive
-    def test_branding(self):
+    @testlib.nondestructive
+    def testBranding(self):
         m = self.machine
         m.start_cockpit()
 
@@ -989,15 +1298,27 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
 
         # We don't have access to the stuff on the filesystem if it's living in
         # the container.
-        if not m.ostree_image:
+        if not m.ws_container:
             # make sure that there are no broken links in "our" directory
-            self.assertEqual(m.execute(f'find {branddir} -xtype l'), '')
+            find_broken = f'find {branddir} -xtype l'
+            # anaconda branding symlinks dangle on Fedora < 46 where fedora-logos
+            # does not ship the target files yet
+            if m.image in ["fedora-43", "fedora-44", "fedora-45"]:
+                find_broken += ' -not -name "anaconda-branding*" -not -name "webui-header-logo.png"'
+            self.assertEqual(m.execute(find_broken), '')
 
             # branding.css undergoes variable substitution based on the content of
             # /usr/lib/os-release.  Perform the substitution for ourselves for
             # validation.  envsubst comes from gettext.
-            os_release_vars = m.execute("cat /usr/lib/os-release").replace('\n', ' ')
-            m.execute(f'{os_release_vars} envsubst < {branddir}/branding.css > /tmp/branding.ref')
+            # cockpit-ws may serve version-specific branding (e.g., fedora-44/)
+            # instead of the generic one (fedora/), so use that as the reference
+            css_branddir = branddir
+            version_branddir = f'/usr/share/cockpit/branding/{m.image}'
+            if m.execute(f'test -e {version_branddir}/branding.css && echo exists || true').strip() == 'exists':
+                css_branddir = version_branddir
+            os_release_vars = m.execute("cat /usr/lib/os-release")
+            os_release_vars = re.sub(r"#.*\n", '', os_release_vars, flags=re.MULTILINE).replace('\n', ' ')
+            m.execute(f'{os_release_vars} envsubst < {css_branddir}/branding.css > /tmp/branding.ref')
             self.addCleanup(m.execute, "rm /tmp/branding.ref")
 
         # fetch some files and make sure they match what we expect
@@ -1014,12 +1335,15 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
             self.addCleanup(m.execute, f"rm /tmp/{name}")
 
             # compare that it matches what we expected
-            if not m.ostree_image:
+            if not m.ws_container:
                 m.execute(f'cmp /tmp/{name} {reference}')
 
-        # some brands miss the images, but the OSes we CI have them all
+        # some brands miss the images, but the OSes we CI have them all except in opensuse which is missing logo.png
         curl_and_compare('branding.css', 'text/css', reference='/tmp/branding.ref')
-        curl_and_compare('logo.png', 'image/png')
+        if "opensuse" in m.image:
+            curl_and_compare('default.png', 'image/png')
+        else:
+            curl_and_compare('logo.png', 'image/png')
         curl_and_compare('favicon.ico')
 
         # do a pixel test to make sure everything looks like we expect
@@ -1028,9 +1352,179 @@ until pgrep -f '^/usr/bin/cockpit-bridge.*--privileged'; do sleep 1; done
         b.wait_visible("#login")
         b.assert_pixels("body", "login-screen")
 
+        # our supported OSes should all have branding make sure it matches os-release
+        if m.image.startswith("ubuntu"):
+            # reflects src/branding/ubuntu/branding.scss
+            expected = m.execute('. /usr/lib/os-release; echo "$PRETTY_NAME"').strip()
+        else:
+            expected = m.execute('. /usr/lib/os-release; echo "$NAME $VARIANT"').strip()
+            # quirk: trailing space hard to avoid due to the empty variant wrapped in <b>
+            if m.image == 'arch':
+                expected += ' '
 
-@skipDistroPackage()
-class TestReverseProxy(MachineCase):
+        b.wait_text("#brand", expected)
+
+        # customize branding in package dirs
+        if not m.ws_container and not m.ostree_image:
+            self.write_file(f"{css_branddir}/branding.css", """
+    :root {
+        --pf-t--global--color--brand--default: #FF5001;
+    }""")
+            b.reload(ignore_cache=True)
+            b.login_and_go("/system", superuser=False)
+            # PF button uses PF brand color, check that
+            b.wait_visible('.ct-limited-access-alert button')
+            bgcol = b.eval_js(
+                "getComputedStyle(document.querySelector('.ct-limited-access-alert button')).backgroundColor")
+            self.assertEqual(bgcol, "rgb(255, 80, 1)")
+            b.logout()
+
+        # customize branding in /etc/cockpit; overrides package dirs
+        if not m.ws_container:
+            m.upload(["verify/files/bg-plain.jpg"], "/etc/cockpit/branding/")
+            m.write("/etc/cockpit/branding/branding.css", """
+    :root {
+        --pf-t--global--color--brand--default: #50FF02;
+    }
+    html body.login-pf { background: url("bg-plain.jpg"); background-size: cover; }
+    """)
+            # cockpit-ws only detects branding on startup, and browsers cache; so apply some force
+            m.restart_cockpit()
+            b.login_and_go("/system", superuser=False)
+            b.reload(ignore_cache=True)
+            b.enter_page("/system")
+
+            b.wait_visible('.ct-limited-access-alert button')
+            bgcol = b.eval_js(
+                "getComputedStyle(document.querySelector('.ct-limited-access-alert button')).backgroundColor")
+            self.assertEqual(bgcol, "rgb(80, 255, 2)")
+            b.logout()
+            b.wait_visible("#login")
+            b.assert_pixels("body", "login-screen-custom-background")
+
+    @testlib.skipOstree("tests cockpit-ws package")
+    @testlib.skipWsContainer("tests cockpit-ws package")
+    @testlib.nondestructive
+    def testAuthDirectSession(self):
+        m = self.machine
+        b = self.browser
+
+        m.stop_cockpit()
+        # make sure that this doesn't use the session socket
+        m.execute('systemctl mask --now cockpit-session.socket')
+        self.addCleanup(m.execute, 'systemctl unmask cockpit-session.socket')
+        m.write('/etc/cockpit/cockpit.conf', f"""
+[Negotiate]
+Action=none
+
+[Basic]
+Command={self.libexecdir}/cockpit-session
+""")
+
+        # cockpit-ws has to run as root for this, as cockpit-session isn't suid root any more
+        m.execute(f"systemd-run --unit=custom-ws.service {self.libexecdir}/cockpit-ws --no-tls")
+        self.addCleanup(m.execute, "systemctl stop custom-ws.service")
+        m.wait_for_cockpit_running()
+
+        b.login_and_go(None)
+        b.wait_text('#current-username', 'admin')
+        b.logout()
+
+        # Arch logs this to the journal
+        self.allow_journal_messages("cockpit-session:.*Activate the web console with.*")
+
+    @testlib.skipWsContainer("no local config with cockpit/ws")
+    @testlib.nondestructive
+    def testXdgConfig(self):
+        xdg_env = f"XDG_CONFIG_DIRS={self.vm_tmpdir}/xdg:/etc/test-xdg\n"
+        m = self.machine
+        self.write_file("/etc/systemd/system/service.d/xdg.conf",
+                        f"[Service]\nEnvironment={xdg_env}\n",
+                        post_restore_action="systemctl daemon-reload")
+        m.execute("systemctl daemon-reload")
+
+        m.execute("mkdir -p /etc/test-xdg/cockpit; mv /etc/cockpit/ws-certs.d /etc/test-xdg/cockpit/")
+        self.addCleanup(m.execute, "rm -rf /etc/test-xdg")
+        m.write("/etc/test-xdg/cockpit/cockpit.conf",
+                "[WebService]\nLoginTitle=ExDeeGee\nAllowUnencrypted=true\n")
+
+        # make sure this is not used
+        m.write("/etc/cockpit/cockpit.conf",
+                "[WebService]\nLoginTitle=NoNoNo\nAllowUnencrypted=false\n")
+        m.start_cockpit(tls=True)
+
+        # https works
+        out = m.execute("curl --insecure --head https://localhost:9090/")
+        self.assertIn("HTTP/1.1 200 OK", out)
+        self.assertIn("Set-Cookie: cockpit", out)
+
+        # http from non-localhost works
+        b = self.browser
+        b.open("/system")
+        b.wait_visible("#login")
+        b.wait_text("#server-name", "ExDeeGee")
+
+        # uses the expected certs
+        self.assertEqual(m.execute("readlink /run/cockpit/tls/server/0.key.source").strip(),
+                         "/etc/test-xdg/cockpit/ws-certs.d/0-self-signed.key")
+        # and did not generate new ones
+        self.assertNotIn("ws-certs.d", m.execute("ls /etc/cockpit"))
+        # properly iterates over dirs, ignores the one without files
+        self.assertNotIn("xdg", m.execute(f"ls {self.vm_tmpdir}"))
+
+        # bridge respects it too
+        self.write_file("/etc/environment", f"{xdg_env}\n", append=True)
+        m.write("/etc/test-xdg/cockpit/systemd.override.json", """{
+    "menu": {
+        "services": { "label": "Hackices" }
+    }
+}""")
+        self.login_and_go(None)
+        b.wait_visible("#nav-system li:contains('Hackices')")
+        self.assertFalse(b.is_present("#nav-system li:contains('Services')"))
+        b.logout()
+
+        # still starts with a broken config (no section headers)
+        m.write("/etc/test-xdg/cockpit/cockpit.conf", "LoginTitle=NoNoNO\n")
+        m.execute("systemctl stop cockpit")
+        self.login_and_go(None)
+        b.wait_visible("#nav-system li:contains('Hackices')")
+        self.assertFalse(b.is_present("#nav-system li:contains('Services')"))
+        b.logout()
+        # message from cockpit-ws
+        self.allow_journal_messages(".*cockpit.conf: key=val line not in any section.*")
+        # message from bridge
+        self.allow_journal_messages(".*cockpit.conf is invalid: File contains no section headers.*")
+        self.allow_journal_messages(".*cockpit.conf.*line: 1")
+        self.allow_journal_messages(".*LoginTitle=NoNoNO.*")
+
+    @testlib.nondestructive
+    @testlib.skipBeiboot("no cockpit-bridge binary on host in beiboot mode")
+    def testBridgeCLI(self):
+        m = self.machine
+
+        out = m.execute("cockpit-bridge --help")
+        # this needs to work with both the C and Python bridges
+        self.assertRegex(out, r"[uU]sage:")
+        self.assertIn("--packages", out)
+
+        version = m.execute("cockpit-bridge --version")
+        self.assertIn("Protocol: 1", version)
+        self.assertRegex(version, r"Version: \d{3,}")
+
+        packages = m.execute("cockpit-bridge --packages")
+        self.assertRegex(packages, r"(^|\n)base1\s+.*/usr/share/cockpit/base1")
+        # also includes menu and tools entries
+        self.assertRegex(packages, r"(^|\n)system\s.*Services.*Terminal.*\s/usr/share/cockpit/systemd")
+
+        bridges = json.loads(m.execute("cockpit-bridge --bridges").strip())
+        bridge_names = [b['name'] for b in bridges]
+        self.assertGreater(len(bridges), 0)
+        self.assertIn('sudo', bridge_names)
+
+
+@testlib.skipImage("TODO: fix for OpenSUSE", "opensuse-tumbleweed")
+class TestReverseProxy(testlib.MachineCase):
 
     provision = {
         "0": {"forward": {"443": 8443}}
@@ -1045,62 +1539,77 @@ class TestReverseProxy(MachineCase):
         m.upload(["../src/tls/ca/alice.pem", "../src/tls/ca/alice.key"], "/etc/pki")
 
         m.write("/etc/cockpit/cockpit.conf", """[WebService]
-Origins = https://%(origin)s wss://%(origin)s
+Origins = https://{origin} wss://{origin}
+ForwardedForHeader = X-Forwarded-For
 ProtocolHeader = X-Forwarded-Proto
-""" % {"origin": m.forward["443"]}, append=True)
+""".format(origin=m.forward["443"]), append=True)
 
         m.execute("setsebool -P httpd_can_network_connect on")
+        # these tests are running the cockpit-ws binary directly, not via cockpit.socket
+        m.execute("systemctl start cockpit-session.socket")
         self.allow_journal_messages("audit.*bool=httpd_can_network_connect.*val=1.*")
+        # tests don't patiently wait for sessions to shut down properly
+        self.allow_restart_journal_messages()
 
-    def checkCockpitOnProxy(self, urlroot=""):
-        b = self.browser
-
+    def callProxyCurl(self, path, *args):
         # should use nginx' certificate, not cockpit's; use --resolve so that SNI matches the certificate's CN
         (https_host, https_port) = self.machine.forward["443"].split(':')
-        out = subprocess.check_output(
-            ["curl", "--verbose", "--head",
+        return subprocess.check_output(
+            ["curl", "--verbose",
              "--resolve", f"alice:{https_port}:{https_host}",
-             "--cacert", os.path.join(TEST_DIR, "../src/tls/ca/ca.pem"),
-             f"https://alice:{https_port}{urlroot}/cockpit/static/login.html"],
+             "--cacert", os.path.join(testlib.TEST_DIR, "../src/tls/ca/ca.pem"),
+             *args,
+             f"https://alice:{https_port}{path}"],
             stderr=subprocess.STDOUT)
+
+    def checkCockpitOnProxy(self, urlroot="", login=True):
+        b = self.new_browser()
+
+        out = self.callProxyCurl(f"{urlroot}/cockpit/static/login.html", "--head")
         self.assertIn(b"HTTP/1.1 200 OK", out)
         self.assertIn(b"subject: CN=alice; DC=COCKPIT", out)
 
         # works with browser (but we can't set our CA)
-        b.ignore_ssl_certificate_errors(True)
+        (https_host, https_port) = self.machine.forward["443"].split(':')
         b.open(f"https://{https_host}:{https_port}{urlroot}/system")
-        b.wait_visible("#login")
-        b.set_val("#login-user-input", "admin")
-        b.set_val("#login-password-input", "foobar")
-        b.click('#login-button')
-        b.expect_load()
+        if login:
+            b.wait_visible("#login")
+            b.set_val("#login-user-input", "admin")
+            b.set_val("#login-password-input", "foobar")
+            b.click('#login-button')
         b.wait_visible('#content')
+        # Verify that the urlRoot is applied to links in the navbar.
+        b.wait_visible(f'#host-apps a[href="{urlroot}/system"]')
+
+        if login:
+            # check that we show up in the system logs from the browser's IP, not the proxy's
+            self.assertIn('(172.27.0.2)', self.machine.execute('who'))
         b.logout()
 
-    @skipImage("nginx not installed", "centos-8-stream", "debian-stable", "debian-testing", "fedora-coreos",
-               "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "ubuntu-stable", "ubuntu-2004", "arch")
-    @skipBrowser("Firefox needs proper cert and CA", "firefox")
+    @testlib.skipImage("nginx not installed", "centos-*", "rhel-*", "debian-*", "ubuntu-*", "arch")
+    @testlib.skipOstree("nginx not installed")
     def testNginxTLS(self):
-        '''test proxying to Cockpit with TLS
+        """test proxying to Cockpit with TLS
 
         As described on https://github.com/cockpit-project/cockpit/wiki/Proxying-Cockpit-over-NGINX
         This use use case is important for proxying a remote machine.
-        '''
+        """
         m = self.machine
 
         m.write("/etc/nginx/conf.d/cockpit.conf", """
-server {
+server {{
     listen 443 ssl;
-    server_name %(origin)s;
+    server_name {origin};
     root /srv/www;
 
     ssl_certificate "/etc/pki/alice.pem";
     ssl_certificate_key "/etc/pki/alice.key";
 
-    location / {
+    location / {{
         # Required to proxy the connection to Cockpit
         proxy_pass https://127.0.0.1:9090;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         # Required for web sockets to function
@@ -1112,19 +1621,22 @@ server {
         # Pass ETag header from Cockpit to clients.
         # See: https://github.com/cockpit-project/cockpit/issues/5239
         gzip off;
-    }
-}
-""" % {"origin": m.forward["443"]})
+    }}
+}}
+""".format(origin=m.forward["443"]))
 
         m.execute("systemctl start nginx")
         m.start_cockpit(tls=True)
         self.checkCockpitOnProxy()
 
+        # avoid crash when stopping the unit: https://bugzilla.redhat.com/show_bug.cgi?id=2304015
+        m.execute("nginx -s stop")
+
         # now test with UrlRoot
         m.write("/etc/cockpit/cockpit.conf", "UrlRoot = cockpit-root\n", append=True)
         m.execute("systemctl stop cockpit.service")
-        self.sed_file("s_location /_location /cockpit-root_", "/etc/nginx/conf.d/cockpit.conf",
-                      "systemctl restart nginx")
+        self.sed_file("s_location /_location /cockpit-root_", "/etc/nginx/conf.d/cockpit.conf")
+        m.execute("systemctl start nginx")
         self.checkCockpitOnProxy(urlroot="/cockpit-root")
 
         # get a non-cockpit file from the server
@@ -1135,19 +1647,13 @@ server {
                  "/srv/www/embed-cockpit/")
         m.execute("if selinuxenabled 2>&1; then chcon -R -t httpd_sys_content_t /srv/www; fi")
 
-        (https_host, https_port) = self.machine.forward["443"].split(':')
-        out = subprocess.check_output(
-            ["curl", "--verbose",
-             "--resolve", f"alice:{https_port}:{https_host}",
-             "--cacert", os.path.join(TEST_DIR, "../src/tls/ca/ca.pem"),
-             f"https://alice:{https_port}/embed-cockpit/embed.css"],
-            stderr=subprocess.STDOUT)
+        out = self.callProxyCurl("/embed-cockpit/embed.css")
         self.assertIn(b"HTTP/1.1 200 OK", out)
         self.assertIn(b"#embed-links", out)
 
         # embedding
         b = self.browser
-        b.ignore_ssl_certificate_errors(True)
+        (https_host, https_port) = self.machine.forward["443"].split(':')
         b.open(f"https://{https_host}:{https_port}/embed-cockpit/index.html")
         b.set_val("#embed-address", f"https://{https_host}:{https_port}/cockpit-root")
         b.click("#embed-full")
@@ -1158,31 +1664,30 @@ server {
         b.set_val("#login-user-input", "admin")
         b.set_val("#login-password-input", "foobar")
         b.click('#login-button')
-        b.expect_load_frame("embed-full")
-        b.wait_visible('article.system-health')
+        b.wait_visible('.pf-v6-c-card.system-health')
 
-    @skipImage("nginx not installed", "centos-8-stream", "debian-stable", "debian-testing", "fedora-coreos",
-               "rhel-8-4", "rhel-8-5", "rhel-8-6", "rhel-9-0", "ubuntu-stable", "ubuntu-2004", "arch")
-    @skipBrowser("Firefox needs proper cert and CA", "firefox")
+    @testlib.skipImage("nginx not installed", "centos-*", "rhel-*", "debian-*", "ubuntu-*", "arch")
+    @testlib.skipOstree("nginx not installed")
     def testNginxNoTLS(self):
-        '''test proxying to Cockpit with plain HTTP
+        """test proxying to Cockpit with plain HTTP
 
         This can be done when nginx and cockpit run on the same machine.
-        '''
+        """
         m = self.machine
 
         m.write("/etc/nginx/conf.d/cockpit.conf", """
-server {
+server {{
     listen 443 ssl;
-    server_name %(origin)s;
+    server_name {origin};
 
     ssl_certificate "/etc/pki/alice.pem";
     ssl_certificate_key "/etc/pki/alice.key";
 
-    location / {
+    location / {{
         # Required to proxy the connection to Cockpit
         proxy_pass http://127.0.0.1:9090;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         # Required for web sockets to function
@@ -1194,20 +1699,50 @@ server {
         # Pass ETag header from Cockpit to clients.
         # See: https://github.com/cockpit-project/cockpit/issues/5239
         gzip off;
-    }
-}
-""" % {"origin": m.forward["443"]})
+    }}
+}}
+""".format(origin=m.forward["443"]))
 
         m.execute("systemctl start nginx")
 
-        # start cockpit-ws in proxy mode, skip all the ws-certs.d/ steps
-        m.spawn(f"su -s /bin/sh -c '{self.libexecdir}/cockpit-ws --address=127.0.0.1 --for-tls-proxy' cockpit-wsinstance", "ws.log")
-        m.wait_for_cockpit_running()
+        def run_ws(extra_opts=""):
+            m.spawn(
+                f"runuser -u cockpit-session-socket -- {self.libexecdir}/cockpit-ws "
+                f"--address=127.0.0.1 --for-tls-proxy {extra_opts}", "ws.log")
+            m.wait_for_cockpit_running()
 
+        def kill_ws():
+            m.execute("pkill cockpit-ws; while pgrep -a cockpit-ws; do sleep 1; done")
+
+        # start cockpit-ws in proxy mode, skip all the ws-certs.d/ steps
+        run_ws()
         self.checkCockpitOnProxy()
+        kill_ws()
+
+        # works also without the login page (krb, oauth, --local-session, etc.)
+        run_ws("--local-session=cockpit-bridge")
+        self.checkCockpitOnProxy(login=False)
+        kill_ws()
+
+        # avoid crash when stopping the unit: https://bugzilla.redhat.com/show_bug.cgi?id=2304015
+        m.execute("nginx -s stop")
+
+        # UrlRoot + login page
+        m.write("/etc/cockpit/cockpit.conf", "UrlRoot = myroot\n", append=True)
+        self.sed_file("s_location /_location /myroot_", "/etc/nginx/conf.d/cockpit.conf")
+        m.execute("systemctl start nginx")
+        run_ws()
+        self.checkCockpitOnProxy(urlroot="/myroot")
+        kill_ws()
+
+        # UrlRoot without login page
+        run_ws("--local-session=cockpit-bridge")
+        self.checkCockpitOnProxy(urlroot="/myroot", login=False)
+        kill_ws()
 
         self.allow_journal_messages("couldn't register polkit authentication agent.*")
+        self.allow_journal_messages("couldn't change to runtime dir.*Permission denied")
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

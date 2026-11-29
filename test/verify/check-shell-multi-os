@@ -1,214 +1,94 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2013 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
-
-import parent
-from testlib import *
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
 
-def wait_addresses(b, expected):
-    b.wait_js_cond(f'ph_select("#nav-hosts .nav-item a").length == {len(expected)}')
-    for address in expected:
-        b.wait_visible(f"#nav-hosts .nav-item a[href='/@{address}']")
+import testlib
 
 
-def add_machine(b, address, password):
-    b.click("button:contains('Add new host')")
-    b.wait_visible('#hosts_setup_server_dialog')
-    b.set_input_text('#add-machine-address', address)
-    b.click('#hosts_setup_server_dialog .pf-m-primary:contains("Add")')
-    b.wait_in_text('#hosts_setup_server_dialog', f"You are connecting to {address} for the first time.")
-    b.click('#hosts_setup_server_dialog .pf-m-primary')
-
-    if password:
-        b.wait_in_text('#hosts_setup_server_dialog', "Unable to log in")
-        b.set_input_text('#login-custom-password', password)
-        b.click('#hosts_setup_server_dialog button:contains(Log in)')
-
-    b.wait_not_present('#hosts_setup_server_dialog')
-
-
-def wait_stock_addresses(b, expected):
-    b.wait_js_func(
-        """(function(expected) {
-            var nodes = document.querySelectorAll('#dashboard-hosts .list-group-item');
-            var addresses = Array.prototype.map.call(nodes, function(e) {
-                return e.getAttribute("data-address");
-            });
-            return expected.sort().toString() == addresses.sort().toString();
-        })""", expected)
-
-
-def add_stock_machine(b, address, password):
-    b.click('#dashboard-add')
-    b.wait_popup('dashboard_setup_server_dialog')
-    b.set_input_text('#add-machine-address', address)
-
-    b.click('#dashboard_setup_server_dialog button:contains(Add)')
-    b.wait_in_text('#dashboard_setup_server_dialog', "Fingerprint")
-    b.click('#dashboard_setup_server_dialog button:contains(Connect)')
-    if password:
-        b.wait_in_text('#dashboard_setup_server_dialog', "Unable to log in")
-        b.set_input_text('#login-custom-password', password)
-        b.click('#dashboard_setup_server_dialog button:contains(Log in)')
-    b.wait_popdown('dashboard_setup_server_dialog')
-
-
-@skipDistroPackage()
-class TestMultiOS(MachineCase):
+@testlib.skipBeiboot("host switching disabled in beiboot mode")
+class TestRHEL8(testlib.MachineCase):
     provision = {
         "0": {"address": "10.111.113.1/20"},
-        "centos-7": {"address": "10.111.113.5/20", "image": "centos-7"}
+        "stock": {"address": "10.111.113.5/20", "image": "rhel-8-10"}
     }
 
-    def check_spawn(self, b, address):
-        # HACK: Firefox cannot do `cockpit.spawn` as it returns promise
-        # Firefox can wait for promise to resolve, but then cannot get value from it
-        if b.cdp.browser.name == "firefox":
-            return
-        result = b.call_js_func("""(function(address) {
-            return cockpit.spawn(['echo', 'hi'], { host: address });
-        })""", address)
-        self.assertEqual(result, "hi\n")
+    def logout_pf5(self, b: testlib.Browser) -> None:
+        b.switch_to_top()
+        b.wait_visible("#toggle-menu")
+        if (b.attr("#toggle-menu", "aria-expanded") != "true"):
+            b.click("#toggle-menu")
+        b.mouse('#logout', "click", scrollVisible=False)
+        b.wait_visible('#login')
 
-    def check_dbus(self, b, address):
-        # HACK: Firefox cannot do `cockpit.dbus.proxy.call` as it returns promise
-        if b.cdp.browser.name == "firefox":
-            return
-        b.call_js_func("""(function(address) {
-            return cockpit.dbus("org.freedesktop.DBus", { host: address })
-                .proxy("org.freedesktop.DBus", "/").call("GetId");
-        })""", address)
+    def test(self) -> None:
+        """Verify forward/backward compatibility with an older bridge and ws protocol.
 
-    def testCentOS7(self):
+        Testing that a development machine can directly login and via "Add
+        host" load the RHEL 8 shell, and vice-versa.
+        """
+
         dev_m = self.machine
         dev_b = self.browser
 
-        # Newer bridges running under an old cockpit-ws don't get the
-        # support that they need to prompt for the password. So open
-        # up sudo for this test.
-        dev_m.execute("echo '%wheel ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers.d/user-override")
-        dev_m.execute("echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers.d/user-override")
-
-        self.allow_hostkey_messages()
-
-        self.login_and_go()
-        dev_b.click("#hosts-sel button")
-        dev_addresses = ["localhost"]
-        wait_addresses(dev_b, dev_addresses)
-
-        stock_m = self.machines['centos-7']
-        stock_m.execute("firewall-cmd --add-service cockpit")
-        stock_m.start_cockpit()
+        stock_m = self.machines['stock']
+        stock_m.execute("hostnamectl set-hostname stock")
+        self.enable_multihost(dev_m)
 
         # Wait for connectivity between the two
-        wait(lambda: stock_m.execute("ip addr >&2 && ping -q -w5 -c5 10.111.113.1"))
-        wait(lambda: dev_m.execute("ip addr  >&2 && ping -q -w5 -c5 10.111.113.5"))
-
-        stock_m.execute("hostnamectl set-hostname stock")
-        stock_b = self.new_browser(stock_m)
-
-        stock_b.login_and_go("/dashboard", legacy_authorized=True)
-        wait_stock_addresses(stock_b, ["localhost"])
-
-        add_stock_machine(stock_b, "10.111.113.1", password=None)
-        wait_stock_addresses(stock_b, ["localhost", "10.111.113.1"])
-
-        add_machine(dev_b, "10.111.113.5", password="foobar")
-        dev_addresses.append("10.111.113.5")
-        wait_addresses(dev_b, dev_addresses)
-
-        stock_b.switch_to_top()
-        self.check_dbus(stock_b, "10.111.113.1")
-        self.check_dbus(dev_b, "10.111.113.5")
-
-        self.check_spawn(stock_b, "10.111.113.1")
-        self.check_spawn(dev_b, "10.111.113.5")
-
-        dev_b.go("/@10.111.113.5/network")
-        dev_b.wait_visible("iframe.container-frame[name='cockpit1:10.111.113.5/network'][src$='/network/index.html#/']")
-
-        dev_b.go("/@10.111.113.5/storage")
-        dev_b.wait_visible("iframe.container-frame[name='cockpit1:10.111.113.5/storage'][src$='/storage/index.html#/']")
-
-        dev_b.switch_to_top()
-        dev_b.go("/@10.111.113.5/users")
-        dev_b.wait_visible("iframe.container-frame[name='cockpit1:10.111.113.5/users'][src$='/users/index.html#/']")
-
-        stock_b.go("/@10.111.113.1/system")
-        stock_b.wait_visible("iframe.container-frame[name='cockpit1:10.111.113.1/system'][data-loaded]")
-        stock_b.switch_to_frame('cockpit1:10.111.113.1/system')
-        stock_b.wait_text_not("#system_information_hardware_text", "")
-
-        # Messages from previous versions of cockpit
-        self.allow_journal_messages(".*pam_authenticate failed: Authentication failure")
-
-
-@skipDistroPackage()
-class TestMultiOSDirect(MachineCase):
-    provision = {
-        "0": {"address": "10.111.113.1/20"},
-        "centos-7": {"address": "10.111.113.5/20", "image": "centos-7"}
-    }
-
-    def testCentos7Direct(self):
-        b = self.browser
+        stock_m.execute("ping -q -w5 -c5 10.111.113.1")
+        dev_m.execute("ping -q -w5 -c5 10.111.113.5")
 
         self.allow_hostkey_messages()
 
-        self.login_and_go()
-        b.click("#hosts-sel button")
+        dev_m.start_cockpit()
 
-        dev_addresses = ["localhost"]
-        wait_addresses(b, dev_addresses)
+        # dev → stock: direct login
+        dev_b.open("/=10.111.113.5")
+        dev_b.try_login()
+        dev_b.wait_in_text("#hostkey-message-1", "10.111.113.5")
+        dev_b.click('#login-button')
+        dev_b.wait_in_text("#hosts-sel", "admin@stock")
+        dev_b.enter_page("/system")
+        dev_b.wait_in_text(".ct-overview-header-hostname", "stock")
+        dev_b.wait_in_text(".ct-overview-header-hostname", "running Red Hat Enterprise Linux 8")
+        # Shell has been loaded from "stock_m" and is some old PF5
+        # version of Cockpit, so we can't use Browser.logout() which
+        # only works with current PF6 releases from main.
+        self.logout_pf5(dev_b)
 
-        stock_m = self.machines['centos-7']
-        stock_m.execute("hostnamectl set-hostname stock")
+        # dev → stock: via shell Add host
+        dev_b.login_and_go()
+        dev_b.add_machine("10.111.113.5")
+        dev_b.wait_in_text(".ct-overview-header-hostname", "stock")
+        dev_b.wait_in_text(".ct-overview-header-hostname", "running Red Hat Enterprise Linux 8")
+        # Shell has been loaded from "dev_m" and thus is the current PF6 version
+        dev_b.logout()
 
-        add_machine(b, "10.111.113.5", password="foobar")
-        dev_addresses.append("10.111.113.5")
-        wait_addresses(b, dev_addresses)
-        b.logout()
+        dev_m.stop_cockpit()
+        dev_b.kill()
 
-        # Access stock directly from dev
-        b.open("/=10.111.113.5")
-        b.wait_visible("#login")
-        b.wait_not_visible("#badge")
-        b.wait_not_visible("#brand")
-        b.set_input_text("#login-user-input", "admin")
-        b.set_input_text("#login-password-input", "foobar")
-        b.click('#login-button')
-        b.wait_visible("#hostkey-group")
-        b.wait_in_text("#hostkey-message-1", "You are connecting to 10.111.113.5 for the first time.")
-        b.click('#login-button')
+        # stock → dev: direct login
+        stock_m.start_cockpit()
+        stock_b = self.new_browser(stock_m)
+        stock_b.open("/=10.111.113.1")
+        stock_b.try_login()
+        stock_b.wait_in_text("#hostkey-message-1", "10.111.113.1")
+        stock_b.click('#login-button')
+        dev_hostname = dev_m.execute("hostname").strip()
+        stock_b.wait_in_text("#hosts-sel", f"admin@{dev_hostname}")
+        stock_b.enter_page("/system")
+        stock_b.wait_in_text(".ct-overview-header-hostname", dev_hostname)
+        # Shell has been loaded from "dev_m" (via SSH) and thus is the current PF6 version
+        stock_b.logout()
 
-        b.expect_load()
-
-        b.wait_visible("iframe.container-frame[name='cockpit1:localhost/system'][data-loaded]")
-        b.wait_not_visible(".curtains-ct")
-        b.wait_visible("iframe.container-frame[name='cockpit1:localhost/system']")
-        b.switch_to_frame("cockpit1:localhost/system")
-        b.wait_visible("body")
-        b.wait_in_text('#system_information_hostname_button', "stock")
-        b.switch_to_top()
-
-        b.wait_js_cond('window.location.pathname == "/=10.111.113.5/system"')
+        # stock → dev: via shell Add host
+        stock_b.login_and_go()
+        stock_b.add_machine("10.111.113.1", expect_warning=False)
+        stock_b.wait_in_text(".ct-overview-header-hostname", dev_hostname)
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

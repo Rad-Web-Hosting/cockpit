@@ -1,26 +1,14 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2018 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: LGPL-2.1-or-later
 
-import parent
+
 import time
-from testlib import *
-from netlib import NetworkCase
+
+import netlib
+import testlib
 
 
 def wait_unit_state(machine, unit, state):
@@ -32,11 +20,11 @@ def wait_unit_state(machine, unit, state):
         line = machine.execute(f"systemctl show -p ActiveState {unit}")
         return line.strip().split("=")[1]
 
-    wait(lambda: active_state(unit) == state, delay=0.2)
+    testlib.wait(lambda: active_state(unit) == state, delay=0.2)
 
 
 def get_active_rules(machine):
-    active_zones = machine.execute("firewall-cmd --get-active-zones | grep '^[a-zA-Z]'").split()
+    active_zones = machine.execute("firewall-cmd --get-active-zones | grep -o '^[[:alnum:]]*'").split()
     active_rules = []
     for zone in active_zones:
         active_rules += machine.execute(f"firewall-cmd --zone '{zone}' --list-services").split()
@@ -46,50 +34,54 @@ def get_active_rules(machine):
     return active_rules
 
 
-@skipImage("TODO: Arch Linux shows no firewalld page", "arch")
-@skipImage("no firewalld", "fedora-coreos")
-@nondestructive
-@skipDistroPackage()
-class TestFirewall(NetworkCase):
+@testlib.skipOstree("no firewalld")
+@testlib.nondestructive
+class TestFirewall(netlib.NetworkCase):
     def setUp(self):
         super().setUp()
         m = self.machine
-        self.restore_dir("/etc/firewalld", "systemctl try-restart firewalld")
+        self.restore_dir("/etc/firewalld", restart_unit="firewalld")
+
         m.execute("systemctl restart firewalld")
+        testlib.wait(lambda: m.execute("firewall-cmd --state"))
+
         self.btn_danger = "pf-m-danger"
         self.btn_primary = "pf-m-primary"
-        self.default_zone = "public zone"
+        self.default_zone = "Public zone"
 
-        # Temporary remove the test Dbus port 8765, this workaround can be
-        # removed once the pixel tests are merged and the image updated to not
-        # open port 8765
-        if m.image.startswith("fedora"):
-            m.execute("firewall-cmd --permanent --remove-port=8765/tcp")
-            m.execute("firewall-cmd --remove-port=8765/tcp")
-            m.execute("firewall-cmd --reload")
+        # Arch Linux image has no active zones by default
+        if m.image == "arch":
+            m.execute("firewall-cmd --zone 'public' --change-interface='eth0'; firewall-cmd --runtime-to-permanent")
 
     def testNetworkingPage(self):
         b = self.browser
         m = self.machine
-        active_zones = len(m.execute("firewall-cmd --get-active-zones | grep '^[a-zA-Z]'").split())
+
+        def get_num_zones():
+            testlib.wait(lambda: m.execute("firewall-cmd --state"))
+            return int(m.execute("firewall-cmd --get-active-zones | grep --count '^[a-zA-Z]'").strip())
+
+        self.login_and_go("/network", superuser=False)
+
+        active_zones = get_num_zones()
 
         # Zones should be visible as unprivileged user
-        self.login_and_go("/network", superuser=False)
-        self.wait_onoff("#networking-firewall-summary", True)
+        self.wait_onoff("#networking-firewall-summary", val=True)
         wait_unit_state(m, "firewalld", "active")
         b.wait_in_text("#networking-firewall-summary", f"{active_zones} active zone")
         m.execute("systemctl stop firewalld")
         b.relogin("/network", superuser=True)
 
-        self.wait_onoff("#networking-firewall-summary", False)
+        self.wait_onoff("#networking-firewall-summary", val=False)
         self.toggle_onoff("#networking-firewall-summary")
-        self.wait_onoff("#networking-firewall-summary", True)
+        self.wait_onoff("#networking-firewall-summary", val=True)
         wait_unit_state(m, "firewalld", "active")
 
+        active_zones = get_num_zones()
         b.wait_in_text("#networking-firewall-summary", f"{active_zones} active zone")
 
         self.toggle_onoff("#networking-firewall-summary")
-        self.wait_onoff("#networking-firewall-summary", False)
+        self.wait_onoff("#networking-firewall-summary", val=False)
         wait_unit_state(m, "firewalld", "inactive")
         b.wait_in_text("#networking-firewall-summary", "0 active zones")
 
@@ -97,34 +89,61 @@ class TestFirewall(NetworkCase):
         try:
             m.execute("systemctl start firewalld")
             wait_unit_state(m, "firewalld", "active")
-        except Error:
+        except testlib.Error:
             print("====== firewalld.service =======")
             print(m.execute("systemctl status firewalld"))
             raise
 
-        self.wait_onoff("#networking-firewall-summary", True)
-        b.wait_in_text("#networking-firewall-summary", f"{active_zones} active zone")
+        self.wait_onoff("#networking-firewall-summary", val=True)
+        try:
+            testlib.wait(lambda: get_num_zones() == active_zones)
+            b.wait_in_text("#networking-firewall-summary", f"{active_zones} active zone")
+        except testlib.Error:
+            m.execute("firewall-cmd --get-active-zones >&2")
+            raise
 
         try:
             m.execute("systemctl stop firewalld")
             wait_unit_state(m, "firewalld", "inactive")
-        except Error:
+        except testlib.Error:
             print("====== firewalld.service =======")
             print(m.execute("systemctl status firewalld"))
             raise
 
-        self.wait_onoff("#networking-firewall-summary", False)
+        self.wait_onoff("#networking-firewall-summary", val=False)
         b.wait_in_text("#networking-firewall-summary", "0 active zones")
 
         b.click("#networking-firewall-link")
         b.enter_page("/network/firewall")
 
-        b.click(".pf-c-breadcrumb li:first")
+        b.click(".pf-v6-c-breadcrumb li:first-of-type")
 
         b.enter_page("/network")
 
-        self.allow_journal_messages(".*The name org.fedoraproject.FirewallD1 was not provided by any .service files.*",
-                                    ".*org.fedoraproject.FirewallD1: couldn't introspect /org/fedoraproject/FirewallD1/config: GDBus.Error:org.freedesktop.DBus.Error.NoReply: Message recipient disconnected from message bus without replying.*")
+        self.allow_journal_messages(
+            ".*The name org.fedoraproject.FirewallD1 was not provided by any .service files.*",
+            ".*org.fedoraproject.FirewallD1: .*: GDBus.Error:org.freedesktop.DBus.Error.NoReply.*")
+
+    # test missing "pkcheck" binary, in that case fallback to the admin check
+    def testPkcheckMissing(self):
+        b = self.browser
+        m = self.machine
+
+        # Path to the "pkcheck" PolicyKit utility
+        pkcheck = m.execute("command -v pkcheck").strip()
+        # "Hide" pkcheck
+        m.execute(f"mount --bind /dev/null '{pkcheck}'")
+
+        try:
+            # Regular user is not allowed to change the firewall switch
+            self.login_and_go("/network", superuser=False)
+            b.wait_visible("#networking-firewall-switch:disabled")
+
+            # Super user is allowed to change the firewall switch
+            b.relogin("/network", superuser=True)
+            b.wait_visible("#networking-firewall-switch:not([disabled])")
+        finally:
+            m.execute(f"umount '{pkcheck}'")
 
     def testFirewallPage(self):
         b = self.browser
@@ -137,12 +156,12 @@ class TestFirewall(NetworkCase):
 
         # Zones should be visible as unprivileged user
         self.login_and_go("/network/firewall", superuser=False)
-        self.wait_onoff("#firewall-heading-title-group", False)
+        self.wait_onoff("#firewall-heading-title-group", val=True)
         wait_unit_state(m, "firewalld", "active")
         # Wait until the default zone is listed
         b.wait_in_text("#zones-listing .zone-section[data-id='public']", self.default_zone)
         b.wait_not_present("#add-zone-button")
-        # "Add services" button should be disabled
+        # "Add services" button should not be present
         b.wait_not_present(".zone-section[data-id='public'] .add-services-button")
         m.execute("systemctl stop firewalld")
         b.relogin("/network/firewall", superuser=True)
@@ -150,9 +169,9 @@ class TestFirewall(NetworkCase):
         # "Add services" button should not be present
         b.wait_not_present(".add-services-button")
 
-        self.wait_onoff("#firewall-heading-title-group", False)
+        self.wait_onoff("#firewall-heading-title-group", val=False)
         self.toggle_onoff("#firewall-heading-title-group")
-        self.wait_onoff("#firewall-heading-title-group", True)
+        self.wait_onoff("#firewall-heading-title-group", val=True)
         wait_unit_state(m, "firewalld", "active")
 
         # Wait until the default zone is listed
@@ -170,28 +189,38 @@ class TestFirewall(NetworkCase):
 
         # Check that all services are shown.  This only works reliably since #12806
         active_rules = get_active_rules(m)
-        b.wait_js_func("((sel, count) => ph_count(sel) == count)", ".zone-section table.ct-table tbody", len(active_rules))
+        b.wait_count(".zone-section table.ct-table tbody", len(active_rules))
 
-        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] button")
-        b.wait_in_text(".zone-section[data-id='public'] tbody.pf-m-expanded tr.pf-c-table__expandable-row", "Post Office Protocol")
+        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] [data-ouia-component-id='toggle-pop3']")
+        b.wait_in_text(".zone-section[data-id='public'] tbody.pf-m-expanded tr.pf-v6-c-table__expandable-row", "Post Office Protocol")
 
-        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] + tr ." + self.btn_danger)
+        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] button.pf-v6-c-menu-toggle")
+        b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
         b.wait_not_present(".zone-section[data-id='public'] tr[data-row-id='pop3']")
         self.assertNotIn('pop3', m.execute("firewall-cmd --list-services").split())
 
         # Test that service without name is shown properly
-        m.execute("firewall-cmd --permanent --new-service=empty && firewall-cmd --reload && firewall-cmd --add-service=empty")
+        m.execute("firewall-cmd --permanent --new-service=empty; firewall-cmd --reload; firewall-cmd --add-service=empty")
         b.wait_visible(".zone-section[data-id='public'] tr[data-row-id='empty']")
 
         m.execute("firewall-cmd --add-port=9998/udp --add-port=9999/udp --add-port=6666/tcp")
-        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-ports'] > td:nth-of-type(3)", "6666")
-        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-ports'] > td:nth-of-type(4)", "9998, 9999")
-        m.execute("firewall-cmd --remove-port=9998/udp --remove-port=9999/udp --remove-port=6666/tcp")
-        b.wait_not_present(".zone-section[data-id='public'] tr[data-row-id='public-ports']")
+        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-6666-tcp-port']", "6666")
+        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-9998-udp-port']", "9998")
+        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-9999-udp-port']", "9999")
+
+        for (port, ptype) in [(6666, "tcp"), (9998, "udp")]:
+            row_sel = f".zone-section[data-id='public'] tr[data-row-id='public-{port}-{ptype}-port']"
+            b.click(f"{row_sel} button.pf-m-plain")
+            b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
+            b.wait_not_present(row_sel)
+
+        # Also via firewall-cmd
+        m.execute("firewall-cmd --remove-port=9999/udp")
+        b.wait_not_present(".zone-section[data-id='public'] tr[data-row-id='public-9999-udp-port']")
 
         # switch service off again
         self.toggle_onoff("#firewall-heading-title-group")
-        self.wait_onoff("#firewall-heading-title-group", False)
+        self.wait_onoff("#firewall-heading-title-group", val=False)
         wait_unit_state(m, "firewalld", "inactive")
         # "Add services" button should be hidden again
         b.wait_not_present(".zone-section[data-id='public'] .add-services-button")
@@ -214,69 +243,82 @@ class TestFirewall(NetworkCase):
 
         # click on the "Add services" button
         b.click(".zone-section[data-id='public'] .add-services-button")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-pop3")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-pop3")
+
+        # check functionality of radio buttons
+        b.click("#add-services-dialog input[value='ports']")
+        b.wait_not_present("#filter-services-input")
+        b.click("#add-services-dialog input[value='services']")
+        b.wait_visible("#filter-services-input")
 
         # filter for pop3
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-imap")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-imap")
         b.set_input_text("#filter-services-input", "pop")
-        b.wait_not_present(".pf-c-modal-box .service-list #firewall-service-imap")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-pop3")
-        self.assertIn("TCP: 110", b.text(".pf-c-modal-box .service-list li:first-child .service-ports.tcp"))
-        b.wait_not_present(".pf-c-modal-box .service-list li:first-child .service-ports.udp")
+        b.wait_not_present(".pf-v6-c-modal-box .service-list #firewall-service-imap")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-pop3")
+        self.assertIn("TCP: 110", b.text(".pf-v6-c-modal-box .service-list li:first-child .service-ports.tcp"))
+        b.wait_not_present(".pf-v6-c-modal-box .service-list li:first-child .service-ports.udp")
         # clear filter
         b.set_input_text("#filter-services-input", "")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-imap")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-pop3")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-imap")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-pop3")
 
         # filter for port 110
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-imap")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-imap")
         b.set_input_text("#filter-services-input", "110")
-        b.wait_not_present(".pf-c-modal-box .service-list #firewall-service-imap")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-pop3")
-        self.assertIn("TCP: 110", b.text(".pf-c-modal-box .service-list li:first-child .service-ports.tcp"))
-        b.wait_not_present(".pf-c-modal-box .service-list li:first-child .service-ports.udp")
+        b.wait_not_present(".pf-v6-c-modal-box .service-list #firewall-service-imap")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-pop3")
+        self.assertIn("TCP: 110", b.text(".pf-v6-c-modal-box .service-list li:first-child .service-ports.tcp"))
+        b.wait_not_present(".pf-v6-c-modal-box .service-list li:first-child .service-ports.udp")
         # clear filter
         b.set_input_text("#filter-services-input", "")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-imap")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-pop3")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-imap")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-pop3")
 
-        b.assert_pixels(".pf-c-modal-box", "firewall-add-services-to-zone-modal")
+        # HACK: the dialog needs some time to set up after resizing
+        b.assert_pixels(".pf-v6-c-modal-box", "firewall-add-services-to-zone-modal", wait_delay=3)
 
         # don't select anything in the dialog
-        b.click(f"#add-services-dialog footer .{self.btn_primary}")
-        b.wait_not_present(".pf-c-modal-box")
+        b.wait_visible(f"#add-services-dialog .{self.btn_primary}:disabled")
+        b.click("#add-services-dialog footer .btn-cancel")
+        b.wait_not_present(".pf-v6-c-modal-box")
 
         def addService(zone, service):
             b.click(f".zone-section[data-id='{zone}'] .add-services-button")
             b.click(f"#add-services-dialog .service-list #firewall-service-{service}")
             b.click(f"#add-services-dialog footer .{self.btn_primary}")
-            b.wait_not_present(".pf-c-modal-box")
+            b.wait_not_present(".pf-v6-c-modal-box")
             b.wait_visible(f".zone-section[data-id='{zone}'] tr[data-row-id='{service}']")
             self.assertIn(service, m.execute(f"firewall-cmd --zone={zone} --list-services"))
 
         # now add pop3
         addService('public', 'pop3')
-        addService('public', 'freeipa-4')
-        b.click(".zone-section[data-id='public'] tr[data-row-id='freeipa-4'] button")
-        b.wait_visible(".zone-section[data-id='public'] tbody.pf-m-expanded .pf-c-table__expandable-row:contains(Included Services)")
-        b.click(".zone-section[data-id='public'] tr[data-row-id='freeipa-4'] button")
+        freeipa = "freeipa-4"
+        addService("public", freeipa)
+        b.click(
+            f'.zone-section[data-id="public"] tr[data-row-id="{freeipa}"] [data-ouia-component-id="toggle-{freeipa}"]'
+        )
+        b.wait_in_text(".zone-section[data-id='public'] tbody.pf-m-expanded .pf-v6-c-table__expandable-row", "Included Services")
+        b.click(
+            f'.zone-section[data-id="public"] tr[data-row-id="{freeipa}"] [data-ouia-component-id="toggle-{freeipa}"]'
+        )
 
         # pop3 should now not appear any more in Add Services dialog
         b.click(".zone-section[data-id='public'] .add-services-button")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-imap")
-        b.wait_not_present(".pf-c-modal-box .service-list #firewall-service-pop3")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-imap")
+        b.wait_not_present(".pf-v6-c-modal-box .service-list #firewall-service-pop3")
         b.click("#add-services-dialog footer .btn-cancel")
-        b.wait_not_present(".pf-c-modal-box")
+        b.wait_not_present(".pf-v6-c-modal-box")
 
         # should still be here
         b.wait_visible(".zone-section[data-id='public'] tr[data-row-id='http']")
 
         # Service without name should appear in the dialog
-        m.execute("firewall-cmd --permanent --new-service=empty && firewall-cmd --reload")
+        m.execute("firewall-cmd --permanent --new-service=empty; firewall-cmd --reload")
         b.click(".zone-section[data-id='public'] .add-services-button")
-        b.wait_visible(".pf-c-modal-box .service-list #firewall-service-empty")
+        b.wait_visible(".pf-v6-c-modal-box .service-list #firewall-service-empty")
         b.click("#add-services-dialog footer .btn-cancel")
-        b.wait_not_present(".pf-c-modal-box")
+        b.wait_not_present(".pf-v6-c-modal-box")
 
         # remove all services
         services = set(m.execute("firewall-cmd --list-services").strip().split(" "))
@@ -285,21 +327,25 @@ class TestFirewall(NetworkCase):
         # requiring checkboxes to be clicked), then remove all the services
         # belonging either libvirt or public
         for service in services:
-            b.click(f".zone-section[data-id='public'] tr[data-row-id='{service}'] button")
-            b.click(f".zone-section[data-id='public'] tr[data-row-id='{service}'] + tr button.{self.btn_danger}")
+            b.click(f".zone-section[data-id='public'] tr[data-row-id='{service}'] button.pf-v6-c-menu-toggle")
+            b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
             # removing cockpit services requires confirmation
             if service == "cockpit":
                 b.click(f"#delete-confirmation-dialog button.{self.btn_danger}")
             b.wait_not_present(f".zone-section[data-id='public'] tr[data-row-id='{service}']")
         self.assertEqual(m.execute("firewall-cmd --list-services").strip(), "")
 
+        # Test that we show 'Additional ports' even when no service is present
+        m.execute("firewall-cmd --add-port=9998/tcp --zone public")
+        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-9998-tcp-port']", "9998")
+
         # test error handling
         m.execute("firewall-cmd --add-service=pop3")
         b.wait_visible(".zone-section[data-id='public'] tr[data-row-id='pop3']")
-        # remove service via cli and cockpit
-        m.execute("firewall-cmd --remove-service=pop3")
-        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] button")
-        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] + tr ." + self.btn_danger)
+        b.wait_in_text(".zone-section[data-id='public'] tr[data-row-id='public-9998-tcp-port']", "9998")
+        # remove service in cockpit
+        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] button.pf-v6-c-menu-toggle")
+        b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
         b.wait_not_present(".zone-section[data-id='public'] tr[data-row-id='pop3']")
 
     def testAddCustomServices(self):
@@ -326,17 +372,19 @@ class TestFirewall(NetworkCase):
             b.wait_val("#service-name", expected)
 
         def check_error(text):
-            b.wait_visible(f".pf-c-form__helper-text.pf-m-error:contains({text})")
+            b.wait_in_text(".pf-v6-c-form__helper-text .pf-m-error", text)
 
-        def save(identifier, tcp, udp, desc=""):
-            b.click("button:contains(Add ports)")
+        def save(identifier, tcp, udp, desc="", submit_text="Add ports"):
+            b.click(f"button:contains('{submit_text}')")
             b.wait_not_present("#add-services-dialog")
+            # expand-togglecustom--80-82-echo-83-123-snmp
+            print(identifier)
+            # expand-togglefreeipa-4
             line_sel = f".zone-section[data-id='public'] tr[data-row-id='{identifier}']"
-            b.wait_visible(line_sel)
             b.wait_in_text(line_sel, "".join([identifier, tcp, udp]))
             if desc:
                 # Click expand button
-                b.click(line_sel + " button")
+                b.click(f'{line_sel} [data-ouia-component-id="toggle-{identifier}"]')
                 b.wait_text(line_sel + " + tr", desc)
 
             out = m.execute("firewall-cmd --zone public --list-services")
@@ -362,6 +410,8 @@ class TestFirewall(NetworkCase):
         # Test that the service name field is really optional
         b.set_input_text("#service-name", "")
         save("custom--80-82-echo-83-123-snmp", "80-82, 7", "83-123, 161", "custom snmp firewall rule")
+        out = m.execute("firewall-cmd --info-service custom--80-82-echo-83-123-snmp")
+        self.assertIn("ports: 80-82/tcp 7/tcp 83-123/udp 161/udp", out)
 
         open_dialog()
         set_field("#tcp-ports", "80", "custom--http")
@@ -400,9 +450,24 @@ class TestFirewall(NetworkCase):
         set_field("#udp-ports", "19834", "custom--19834")
         b.click(f"#add-services-dialog .{self.btn_primary}")
         b.wait_in_text("#add-services-dialog div.pf-m-danger", "org.fedoraproject.FirewallD1.Exception: NAME_CONFLICT: new_service(): 'custom--19834'")
+        b.click("#add-services-dialog button.btn-cancel")
 
         # should have been removed in the reload
         b.wait_not_present("tr[data-row-id='http']")
+
+        b.click("tr[data-row-id='custom--80-82-echo-83-123-snmp'] button[aria-label=Details]")
+        b.click("tr[data-row-id='custom--80-82-echo-83-123-snmp'] .pf-v6-c-menu-toggle.pf-m-plain")
+        b.click("button.pf-v6-c-menu__item:contains('Edit')")
+        b.wait_val("#tcp-ports", "80-82, 7")
+        b.wait_val("#udp-ports", "83-123, 161")
+        b.wait_val("#service-name", "custom--80-82-echo-83-123-snmp")
+        b.wait_val("#service-description", "custom snmp firewall rule")
+        b.set_input_text("#tcp-ports", "80-82, 8")
+        b.set_input_text("#service-description", "edited snmp firewall rule")
+        b.wait_val("#service-name", "custom--80-82-echo-83-123-snmp")
+        save("custom--80-82-echo-83-123-snmp", "80-82, 8", "83-123, 161", "edited snmp firewall rule", 'Edit service')
+        out = m.execute("firewall-cmd --info-service custom--80-82-echo-83-123-snmp")
+        self.assertIn("ports: 80-82/tcp 8/tcp 83-123/udp 161/udp", out)
 
     def testMultipleZones(self):
         b = self.browser
@@ -417,15 +482,20 @@ class TestFirewall(NetworkCase):
             b.click(f".zone-section[data-id='{zone}'] .add-services-button")
             b.click(f"#add-services-dialog .service-list #firewall-service-{service}")
             b.click(f"#add-services-dialog footer .{self.btn_primary}")
-            b.wait_not_present(".pf-c-modal-box")
+            b.wait_not_present(".pf-v6-c-modal-box")
             b.wait_visible(f".zone-section[data-id='{zone}'] tr[data-row-id='{service}']")
             self.assertIn(service, m.execute(f"firewall-cmd --zone={zone} --list-services"))
 
-        def addZone(zone, interfaces=[], sources=None, error=None):
+        def addZone(zone, interfaces=None, sources=None, error=None, do_pixel=False):
+            if interfaces is None:
+                interfaces = []
             b.click("#add-zone-button")
             b.wait_visible("#add-zone-dialog")
             b.wait_visible(f"#add-zone-dialog footer button.{self.btn_primary}:disabled")
             b.click(f"#add-zone-dialog .add-zone-zones-firewalld input[value='{zone}']")
+
+            if do_pixel:
+                b.assert_pixels("#add-zone-dialog", "firewall-add-zone-dialog")
 
             for i in interfaces:
                 b.click(f"#add-zone-dialog input[value='{i}']")
@@ -443,14 +513,15 @@ class TestFirewall(NetworkCase):
 
             b.wait_not_present("#add-zone-dialog")
             for source in sources.split(",") if sources else []:
-                b.wait_in_text(f"#zones-listing .zone-section[data-id='{zone}'] .zone-section-targets", source)
+                b.wait_in_text(f"#zones-listing .zone-section[data-id='{zone}']", source)
             for i in interfaces:
-                b.wait_in_text(f"#zones-listing .zone-section[data-id='{zone}'] .zone-section-targets", i)
+                b.wait_in_text(f"#zones-listing .zone-section[data-id='{zone}']", i)
             b.wait_visible(f"#zones-listing .zone-section[data-id='{zone}']")
             b.wait_visible(f"#zones-listing .zone-section[data-id='{zone}'] tr[data-row-id='cockpit']")
 
         def removeZone(zone):
-            b.click(f".zone-section[data-id='{zone}'] .zone-section-buttons button.{self.btn_danger}")
+            b.click(f".zone-section[data-id='{zone}'] .zone-section-buttons button.pf-v6-c-menu-toggle")
+            b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
             b.click(f"#delete-confirmation-dialog button.{self.btn_danger}")
             b.wait_not_present(f".zone-section[data-id='{zone}']")
 
@@ -458,7 +529,7 @@ class TestFirewall(NetworkCase):
         b.wait_in_text("#zones-listing .zone-section[data-id='public']", self.default_zone)
 
         # add predefined work zone
-        addZone("work", sources="192.168.1.0/24")
+        addZone("work", sources="192.168.1.0/24", do_pixel=True)
 
         addServiceToZone("pop3", "work")
         b.wait_visible(".zone-section[data-id='work'] tr[data-row-id='pop3']")
@@ -467,14 +538,15 @@ class TestFirewall(NetworkCase):
         b.wait_visible(".zone-section[data-id='public'] tr[data-row-id='pop3']")
 
         # Remove the service from public zone
-        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] button")
-        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] + tr ." + self.btn_danger)
+        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] [data-ouia-component-id='toggle-pop3']")
+        b.click(".zone-section[data-id='public'] tr[data-row-id='pop3'] button.pf-v6-c-menu-toggle")
+        b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
         b.wait_not_present(".zone-section[data-id='public'] tr[data-row-id='pop3']")
         b.wait_visible(".zone-section[data-id='work'] tr[data-row-id='pop3']")
 
         # Remove the service from the work zone
-        b.click(".zone-section[data-id='work'] tr[data-row-id='pop3'] button")
-        b.click(".zone-section[data-id='work'] tr[data-row-id='pop3'] + tr ." + self.btn_danger)
+        b.click(".zone-section[data-id='work'] tr[data-row-id='pop3'] button.pf-v6-c-menu-toggle")
+        b.click(".pf-v6-c-menu__list-item.pf-m-danger button")
         b.wait_not_present(".zone-section[data-id='work'] tr[data-row-id='pop3']")
 
         # remove predefined work zone
@@ -496,4 +568,4 @@ class TestFirewall(NetworkCase):
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()

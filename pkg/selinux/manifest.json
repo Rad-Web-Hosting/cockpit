@@ -1,10 +1,9 @@
 {
-    "requires": {
-	"cockpit": "122"
-    },
-
+    "conditions": [
+        {"path-exists": "/sys/fs/selinux"}
+    ],
     "tools": {
-        "setroubleshoot": {
+        "index": {
             "label": "SELinux",
             "keywords": [
                 {

@@ -11,14 +11,23 @@
 # containers/flatpak/prepare for more information about those.
 
 set -eu
-cd "$(realpath -m "$0"/../../..)"
+cd "${0%/*}/../.."
 
-. containers/flatpak/prepare
+mkdir -p tmp
+cd tmp
 
-prepare "${TARBALL:-}" "${URLBASE:-}"
+MANIFEST="$(../containers/flatpak/prepare)"
 
-flatpak-builder \
-    "$@" \
-    --disable-rofiles-fuse \
-    --force-clean \
-    --install flatpak-build-dir "${FLATPAK_ID}".yml
+flatpak run \
+    org.flatpak.Builder \
+        "$@" \
+        --force-clean \
+        --mirror-screenshots-url=https://dl.flathub.org/media \
+        --compose-url-policy=full \
+        --install flatpak-build-dir "${MANIFEST}"
+
+flatpak run \
+    --command=flatpak-builder-lint \
+    org.flatpak.Builder \
+        --exceptions \
+        builddir flatpak-build-dir

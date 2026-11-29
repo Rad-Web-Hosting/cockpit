@@ -1,20 +1,6 @@
 /*
- * This file is part of Cockpit.
- *
  * Copyright (C) 2019 Red Hat, Inc.
- *
- * Cockpit is free software; you can redistribute it and/or modify it
- * under the terms of the GNU Lesser General Public License as published by
- * the Free Software Foundation; either version 2.1 of the License, or
- * (at your option) any later version.
- *
- * Cockpit is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General Public License
- * along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
 #include "config.h"
@@ -79,7 +65,7 @@ load_cert_from_dir (const char *dir_name,
  * Return certificate path on success, or %NULL if none is found or
  * another error occurs (such as a permissions problem, etc).
  *
- * @error must be a pointer to a `char *` originally containining %NULL.
+ * @error must be a pointer to a `char *` originally containing %NULL.
  * It will be set to the error message in case of errors, and %NULL will
  * be returned.  If the error is "no certificate was found" and
  * @missing_ok is %TRUE then %NULL will be returned, but @error will be

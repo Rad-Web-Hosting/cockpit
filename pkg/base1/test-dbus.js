@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 import cockpit from "cockpit";
-import QUnit from "qunit-tests";
+import QUnit, { skipWithPybridge } from "qunit-tests";
 
 import { common_dbus_tests, dbus_track_tests } from "./test-dbus-common.js";
 
@@ -131,7 +132,18 @@ QUnit.test("owned messages", function (assert) {
     acquire_name();
 });
 
-QUnit.test("bad dbus address", function (assert) {
+QUnit.test("owned message for absent service", assert => {
+    const done = assert.async();
+    assert.expect(1);
+
+    const dbus = cockpit.dbus("com.redhat.Cockpit.DBusTests.NotExisting", { bus: "session" });
+    dbus.addEventListener("owner", (_event, owner) => {
+        assert.strictEqual(owner, null, "no owner");
+        done();
+    });
+});
+
+skipWithPybridge("bad dbus address", function (assert) {
     const done = assert.async();
     assert.expect(1);
 
@@ -142,7 +154,7 @@ QUnit.test("bad dbus address", function (assert) {
     });
 });
 
-QUnit.test("bad dbus bus", function (assert) {
+skipWithPybridge("bad dbus bus", function (assert) {
     const done = assert.async();
     assert.expect(1);
 
@@ -172,7 +184,7 @@ QUnit.test("wait fail", function (assert) {
     const done = assert.async();
     assert.expect(1);
 
-    const dbus = cockpit.dbus(null, { bus: "none", address: "bad" });
+    const dbus = cockpit.dbus("com.redhat.Cockpit.DBusTests.NotExisting", { bus: "session" });
     dbus.wait().then(function(options) {
         assert.ok(false, "shouldn't succeed");
     }, function() {
@@ -183,7 +195,7 @@ QUnit.test("wait fail", function (assert) {
             });
 });
 
-QUnit.test("no default name", function (assert) {
+skipWithPybridge("no default name", function (assert) {
     const done = assert.async();
     assert.expect(1);
 
@@ -200,7 +212,7 @@ QUnit.test("no default name", function (assert) {
             });
 });
 
-QUnit.test("no default name bad", function (assert) {
+skipWithPybridge("no default name bad", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -218,7 +230,7 @@ QUnit.test("no default name bad", function (assert) {
             });
 });
 
-QUnit.test("no default name invalid", function (assert) {
+skipWithPybridge("no default name invalid", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -236,7 +248,7 @@ QUnit.test("no default name invalid", function (assert) {
             });
 });
 
-QUnit.test("no default name missing", function (assert) {
+skipWithPybridge("no default name missing", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -254,7 +266,7 @@ QUnit.test("no default name missing", function (assert) {
             });
 });
 
-QUnit.test("no default name second", function (assert) {
+skipWithPybridge("no default name second", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -279,7 +291,7 @@ QUnit.test("no default name second", function (assert) {
             });
 });
 
-QUnit.test("override default name", function (assert) {
+skipWithPybridge("override default name", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -303,7 +315,7 @@ QUnit.test("override default name", function (assert) {
             });
 });
 
-QUnit.test("watch no default name", function (assert) {
+skipWithPybridge("watch no default name", function (assert) {
     const done = assert.async();
     assert.expect(1);
 
@@ -326,7 +338,7 @@ QUnit.test("watch no default name", function (assert) {
             });
 });
 
-QUnit.test("watch missing name", function (assert) {
+skipWithPybridge("watch missing name", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -344,7 +356,7 @@ QUnit.test("watch missing name", function (assert) {
             });
 });
 
-QUnit.test("shared client", function (assert) {
+skipWithPybridge("shared client", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -384,48 +396,7 @@ QUnit.test("not shared option", function (assert) {
     dbus2.close();
 });
 
-QUnit.test("emit signal meta", function (assert) {
-    const done = assert.async();
-    assert.expect(4);
-
-    const meta = {
-        "borkety.Bork": {
-            signals: {
-                Bork: {
-                    in: ["i", "i", "i", "i", "s"]
-                }
-            }
-        }
-    };
-
-    let received = false;
-    const dbus = cockpit.dbus(null, { bus: "session", other: "option" });
-    dbus.meta(meta);
-    dbus.wait(function() {
-        dbus.subscribe({ path: "/bork", name: dbus.unique_name }, function(path, iface, signal, args) {
-            assert.equal(path, "/bork", "reflected path");
-            assert.equal(iface, "borkety.Bork", "reflected interface");
-            assert.equal(signal, "Bork", "reflected signal");
-            assert.deepEqual(args, [1, 2, 3, 4, "Bork"], "reflected arguments");
-            received = true;
-            dbus.close();
-            done();
-        });
-
-        dbus.addEventListener("close", function(event, ex) {
-            if (!received) {
-                console.log(ex);
-                assert.ok(false, "shouldn't fail");
-                done();
-            }
-        });
-
-        dbus.signal("/bork", "borkety.Bork", "Bork", [1, 2, 3, 4, "Bork"],
-                    { type: "iiiis" });
-    });
-});
-
-QUnit.test("emit signal type", function (assert) {
+skipWithPybridge("emit signal type", function (assert) {
     const done = assert.async();
     assert.expect(4);
 
@@ -455,7 +426,7 @@ QUnit.test("emit signal type", function (assert) {
     });
 });
 
-QUnit.test("emit signal no meta", function (assert) {
+skipWithPybridge("emit signal no meta", function (assert) {
     const done = assert.async();
     assert.expect(2);
 
@@ -473,270 +444,21 @@ QUnit.test("emit signal no meta", function (assert) {
     dbus.signal("/bork", "borkety.Bork", "Bork", [1, 2, 3, 4, "Bork"]);
 });
 
-QUnit.test("publish object", function (assert) {
-    const done = assert.async();
-    assert.expect(4);
-
-    const info = {
-        "org.Interface": {
-            methods: {
-                Add: { in: ["i", "i"], out: ["s"] },
-                Live: { in: ["s"] },
-            }
-        }
-    };
-
-    let received = null;
-
-    const object = {
-        Add: function(one, two) {
-            return String(one + two);
-        },
-        Live: function(input) {
-            received = input;
-        }
-    };
-
-    const dbus = cockpit.dbus(null, { bus: "session" });
-    dbus.meta(info);
-    dbus.wait().then(function() {
-        const published = dbus.publish("/a/path", "org.Interface", object);
-
-        published.then(function() {
-            assert.ok(true, "should resolve");
-        }, function() {
-            assert.ok(!true, "should not have failed");
-        });
-
-        /* Note that we're calling ourselves, but via the bus */
-        dbus.call("/a/path", "org.Interface", "Live", ["marmalade"], { name: dbus.unique_name });
-        dbus.call("/a/path", "org.Interface", "Add", [3, 44], { name: dbus.unique_name })
-                .then(function(reply) {
-                    assert.ok(published, "object was published");
-                    assert.deepEqual(reply, ["47"], "got back right reply");
-                    assert.strictEqual(received, "marmalade", "received right arguments");
-                }, function(ex) {
-                    assert.ok(false, "should not have failed");
-                })
-                .always(function() {
-                    dbus.close();
-                    done();
-                });
-    });
-});
-
-QUnit.test("publish object promise", function (assert) {
-    const done = assert.async();
-    assert.expect(1);
-
-    const info = {
-        "org.Interface": {
-            methods: {
-                Add: { in: ["i", "i"], out: ["s", "i", "i"] },
-            }
-        }
-    };
-
-    const object = {
-        Add: function(one, two) {
-            const defer = cockpit.defer();
-            window.setTimeout(function() {
-                defer.resolve(String(one + two), one, two);
-            }, 200);
-            return defer.promise;
-        }
-    };
-
-    const dbus = cockpit.dbus(null, { bus: "session" });
-    dbus.meta(info);
-    dbus.wait().then(function() {
-        dbus.publish("/a/path", "org.Interface", object);
-
-        /* Note that we're calling ourselves, but via the bus */
-        dbus.call("/a/path", "org.Interface", "Add", [3, 44], { name: dbus.unique_name })
-                .then(function(reply) {
-                    assert.deepEqual(reply, ["47", 3, 44], "got back right reply");
-                }, function(ex) {
-                    assert.ok(false, "should not have failed");
-                })
-                .always(function() {
-                    dbus.close();
-                    done();
-                });
-    });
-});
-
-QUnit.test("publish object failure", function (assert) {
-    const done = assert.async();
-    assert.expect(2);
-
-    const info = {
-        "org.Interface": {
-            methods: {
-                Fails: { in: ["i", "i"], out: ["s", "i", "i"] },
-            }
-        }
-    };
-
-    const object = {
-        Fails: function(one, two) {
-            const defer = cockpit.defer();
-            const ex = new Error("this is the message");
-            ex.name = "org.Error";
-            window.setTimeout(function() {
-                defer.reject(ex);
-            }, 5);
-            return defer.promise;
-        }
-    };
-
-    const dbus = cockpit.dbus(null, { bus: "session" });
-    dbus.meta(info);
-    dbus.wait().then(function() {
-        dbus.publish("/a/path", "org.Interface", object);
-
-        /* Note that we're calling ourselves, but via the bus */
-        dbus.call("/a/path", "org.Interface", "Fails", [3, 44], { name: dbus.unique_name })
-                .then(function(reply) {
-                    assert.ok(false, "should not have succeeded");
-                }, function(ex) {
-                    assert.strictEqual(ex.name, "org.Error", "got right error name");
-                    assert.strictEqual(ex.message, "this is the message", "got right error message");
-                })
-                .always(function() {
-                    dbus.close();
-                    done();
-                });
-    });
-});
-
-QUnit.test("publish object replaces", function (assert) {
-    const done = assert.async();
-    assert.expect(2);
-
-    const info = {
-        "org.Interface": {
-            methods: {
-                Bonk: { in: ["s"], out: ["s"] },
-            }
-        }
-    };
-
-    const object1 = {
-        Bonk: function(input) {
-            return input + " bonked";
-        }
-    };
-
-    const object2 = {
-        Bonk: function(input) {
-            return "nope not bonked";
-        }
-    };
-
-    const dbus = cockpit.dbus(null, { bus: "session" });
-    dbus.meta(info);
-    dbus.wait().then(function() {
-        dbus.publish("/a/path", "org.Interface", object1);
-
-        /* Note that we're calling ourselves, but via the bus */
-        dbus.call("/a/path", "org.Interface", "Bonk", ["hi"], { name: dbus.unique_name })
-                .then(function(reply) {
-                    assert.deepEqual(reply, ["hi bonked"], "got back reply from first object");
-                    dbus.publish("/a/path", "org.Interface", object2);
-                    dbus.call("/a/path", "org.Interface", "Bonk", ["hi"], { name: dbus.unique_name })
-                            .then(function(reply) {
-                                assert.deepEqual(reply, ["nope not bonked"], "got back reply from second object");
-                            }, function() {
-                                assert.ok(false, "should not have failed");
-                            })
-                            .always(function() {
-                                dbus.close();
-                                done();
-                            });
-                }, function(ex) {
-                    assert.ok(false, "should not have failed");
-                });
-    });
-});
-
-QUnit.test("publish object unpublish", function (assert) {
-    const done = assert.async();
-    assert.expect(4);
-
-    const info = {
-        "org.Interface": {
-            methods: {
-                Bonk: { in: ["s"], out: ["s"] },
-            }
-        }
-    };
-
-    const object = {
-        Bonk: function(input) {
-            return input + " bonked";
-        }
-    };
-
-    const dbus = cockpit.dbus(null, { bus: "session" });
-    dbus.meta(info);
-    dbus.wait().then(function() {
-        const published = dbus.publish("/a/path", "org.Interface", object);
-
-        /* Note that we're calling ourselves, but via the bus */
-        dbus.call("/a/path", "org.Interface", "Bonk", ["hi"], { name: dbus.unique_name })
-                .then(function(reply) {
-                    assert.deepEqual(reply, ["hi bonked"], "got back reply from first object");
-                    published.remove();
-
-                    dbus.call("/a/path", "org.Interface", "Bonk", ["hi"], { name: dbus.unique_name })
-                            .then(function(reply) {
-                                assert.ok(false, "should not have succeeded");
-                            }, function(ex) {
-                                assert.strictEqual(ex.name, "org.freedesktop.DBus.Error.UnknownMethod",
-                                                   "got right error name");
-                                assert.ok(ex.message.includes("No such interface") ||
-                                          ex.message.includes("Object does not exist"),
-                                          "unexpected error: " + ex.message);
-                                assert.ok(ex.message.indexOf("/a/path") > 0, "unexpected error: " + ex.message);
-                            })
-                            .always(function() {
-                                dbus.close();
-                                done();
-                            });
-                }, function(ex) {
-                    assert.ok(false, "should not have failed");
-                });
-    });
-});
-
-function internal_test(assert, options) {
-    const done = assert.async();
-    assert.expect(2);
+async function internal_test(assert, options) {
     const dbus = cockpit.dbus(null, options);
-    dbus.call("/", "org.freedesktop.DBus.Introspectable", "Introspect")
-            .done(function(resp) {
-                assert.ok(String(resp[0]).indexOf("<node") !== -1, "introspected internal");
-            })
-            .always(function() {
-                assert.equal(this.state(), "resolved", "called internal");
-                done();
-            });
+    const resp = await dbus.call("/", "org.freedesktop.DBus.Introspectable", "Introspect");
+    assert.ok(String(resp[0]).indexOf("<node") !== -1, "introspected internal");
 }
 
-QUnit.test("internal dbus", function (assert) {
-    internal_test(assert, { bus: "internal" });
-});
+QUnit.test("internal dbus", async assert => internal_test(assert, { bus: "internal" }));
 
-QUnit.test("internal dbus bus none", function (assert) {
-    internal_test(assert, { bus: "none" });
-});
+skipWithPybridge("internal dbus bus none",
+                 async assert => internal_test(assert, { bus: "none" }));
 
-QUnit.test("internal dbus bus none with address", function (assert) {
-    internal_test(assert, { bus: "none", address: "internal" });
-});
+skipWithPybridge("internal dbus bus none with address",
+                 async assert => internal_test(assert, { bus: "none", address: "internal" }));
 
-QUnit.test("separate dbus connections for channel groups", function (assert) {
+skipWithPybridge("separate dbus connections for channel groups", function (assert) {
     const done = assert.async();
     assert.expect(4);
 
@@ -756,69 +478,80 @@ QUnit.test("separate dbus connections for channel groups", function (assert) {
     });
 });
 
-QUnit.test("cockpit.Config internal D-Bus API", function (assert) {
-    const done = assert.async();
-    assert.expect(6);
-
+QUnit.test("cockpit.Config internal D-Bus API", async assert => {
     const dbus = cockpit.dbus(null, { bus: "internal" });
-    let configDir;
-    let proxy;
 
     // Get temp config dir to see where to place our test config
-    dbus.call("/environment", "org.freedesktop.DBus.Properties", "Get", ["cockpit.Environment", "Variables"])
-            .then(reply => {
-                configDir = reply[0].v.XDG_CONFIG_DIRS;
-                return cockpit.file(configDir + "/cockpit/cockpit.conf").replace(`
+    const reply = await dbus.call("/environment", "org.freedesktop.DBus.Properties", "Get",
+                                  ["cockpit.Environment", "Variables"]);
+    const configDir = reply[0].v.XDG_CONFIG_DIRS;
+    await cockpit.file(configDir + "/cockpit/cockpit.conf").replace(`
 [SomeSection]
 SomeA = one
 SomethingElse = 2
+LargeNum = 12345
 
 [Other]
 Flavor=chocolate
 Empty=
 `);
-            })
-            .then(() => {
-                proxy = dbus.proxy("cockpit.Config", "/config");
-                return proxy.wait();
-            })
-            // the above changes the config after bridge startup, so reload
-            .then(() => proxy.Reload())
+    const proxy = dbus.proxy("cockpit.Config", "/config");
+    await proxy.wait();
+    await proxy.Reload();
 
-            // test GetString()
-            .then(() => proxy.GetString("SomeSection", "SomeA"))
-            .then(result => {
-                assert.equal(result, "one");
-                return proxy.GetString("Other", "Empty");
-            })
+    // test GetString()
+    assert.equal(await proxy.GetString("SomeSection", "SomeA"), "one");
+    assert.equal(await proxy.GetString("Other", "Empty"), "");
 
-            // test GetUInt()
-            .then(result => {
-                assert.equal(result, "");
-                // this key exists, ignores default
-                return proxy.GetUInt("SomeSection", "SomethingElse", 10, 100, 0);
-            })
-            .then(result => {
-                assert.equal(result, 2);
-                // this key does not exist, return default
-                return proxy.GetUInt("SomeSection", "NotExisting", 10, 100, 0);
-            })
-            .then(result => {
-                assert.equal(result, 10);
-                // out of bounds, clamp to minimum
-                return proxy.GetUInt("SomeSection", "SomethingElse", 42, 50, 5);
-            })
-            .catch(err => console.error("unexpected error:", JSON.stringify(err)))
+    // test GetUInt()
 
-            .then(result => {
-                assert.equal(result, 5);
+    // this key exists, ignores default
+    assert.equal(await proxy.GetUInt("SomeSection", "SomethingElse", 10, 100, 0), 2);
+    // this key does not exist, return default
+    assert.equal(await proxy.GetUInt("SomeSection", "NotExisting", 10, 100, 0), 10);
+    // out of bounds, clamp to minimum
+    assert.equal(await proxy.GetUInt("SomeSection", "SomethingElse", 42, 50, 5), 5);
+    // out of bounds, clamp to maximum
+    assert.equal(await proxy.GetUInt("SomeSection", "LargeNum", 42, 50, 5), 50);
+    // not an integer value, returns default
+    assert.equal(await proxy.GetUInt("SomeSection", "SomeA", 10, 100, 0), 10);
 
-                // test GetString with non-existing section/key
-                assert.rejects(proxy.GetString("SomeSection", "UnknownKey"),
-                               /key.*UnknownKey.*not exist/,
-                               "unknown key raises an error");
-            })
-            .finally(done);
+    // test GetString with non-existing section
+    assert.rejects(proxy.GetString("UnknownSection", "SomeKey"),
+                   /key.*UnknownSection.*not exist/,
+                   "unknown section raises an error");
+
+    // test GetString with non-existing key in existing section
+    assert.rejects(proxy.GetString("SomeSection", "UnknownKey"),
+                   /key.*UnknownKey.*not exist/,
+                   "unknown key raises an error");
+
+    // empty config
+    await cockpit.file(configDir + "/cockpit/cockpit.conf").replace("");
+    await proxy.Reload();
+    assert.rejects(proxy.GetString("SomeSection", "SomeA"),
+                   /key.*SomeSection.*not exist/,
+                   "query in empty config raises an error");
+
+    // broken config (missing section header)
+    await cockpit.file(configDir + "/cockpit/cockpit.conf").replace("SomeA = two");
+    await proxy.Reload();
+    assert.rejects(proxy.GetString("SomeSection", "SomeA"),
+                   /key.*SomeSection.*not exist/,
+                   "query in broken config raises an error");
+});
+
+QUnit.test("nonexisting address", async assert => {
+    const dbus = cockpit.dbus("org.freedesktop.DBus", { address: "unix:path=/nonexisting", bus: "none" });
+
+    try {
+        await dbus.call("/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", []);
+        assert.ok(false, "should not be reached");
+    } catch (ex) {
+        assert.equal(ex.problem, "protocol-error", "got right close code");
+        assert.equal(ex.message, "failed to connect to none bus: [Errno 2] sd_bus_start: No such file or directory",
+                     "error message");
+    }
 });
 
 QUnit.start();

@@ -1,37 +1,24 @@
-#! /usr/bin/python3
+#! /usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/../common/pywrap", sys.argv)
 
-# This file is part of Cockpit.
 #
 # Copyright (C) 2013 Red Hat, Inc.
-#
-# Cockpit is free software; you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation; either version 2.1 of the License, or
-# (at your option) any later version.
-#
-# Cockpit is distributed in the hope that it will be useful, but
-# WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with Cockpit; If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
 
 import subprocess
 
-import parent
-from testlib import *
+import testlib
 
 
-@skipDistroPackage()
-@nondestructive
-class TestEmbed(MachineCase):
+@testlib.nondestructive
+@testlib.skipBeiboot("no local overrides/config in beiboot mode")
+class TestEmbed(testlib.MachineCase):
 
-    def testBasic(self):
+    def testBasic(self, allow_multi_host=True):
         b = self.browser
         m = self.machine
 
-        self.restore_dir("/home/admin/.local/share/cockpit")
+        self.restore_dir("/home/admin")
         m.execute("mkdir -p /home/admin/.local/share/cockpit/embed-cockpit")
         m.upload(["verify/files/embed-cockpit/index.html",
                   "verify/files/embed-cockpit/embed.js",
@@ -41,19 +28,16 @@ class TestEmbed(MachineCase):
 
         # replace the shell with our embedded page, this way we can avoid
         # cross-origin errors when executing js in the iframe
-        m.write("/etc/cockpit/cockpit.conf", """
+        m.write("/etc/cockpit/cockpit.conf", f"""
 [WebService]
 Shell=/embed-cockpit/index.html
+AllowMultiHost={"yes" if allow_multi_host else "no"}
 """)
         m.start_cockpit()
         self.login_and_go()
 
         b.wait_visible("#embed-loaded")
         b.wait_visible("#embed-address")
-        m.write("/etc/cockpit/cockpit.conf", """
-[WebService]
-Shell=/shell/index.html
-""")
         b.set_val("#embed-address", f"http://{m.web_address}:{m.web_port}")
         b.click("#embed-full")
         b.wait_visible("iframe[name='embed-full'][loaded]")
@@ -67,14 +51,27 @@ Shell=/shell/index.html
         b.switch_to_frame("embed-terminal")
         b.wait_visible("#terminal")
 
-        # Clicking on the link with separate auth, shouldn't log in automatically
+        # Clicking on the link with separate auth, what happens
+        # depends on allow_multi_host
         b.switch_to_top()
         b.click("#embed-auth")
         b.wait_visible("iframe[name='embed-auth'][loaded]")
         b.switch_to_frame("embed-auth")
-        b.wait_visible("#login-user-input")
+        if allow_multi_host:
+            # When multiple connections are allowed, we get a fresh
+            # login page
+            b.wait_visible("#login-user-input")
+        else:
+            # When multiple connections are not allowed, we get
+            # redirected to "/" of the already open session. This
+            # loads the shell, which is /embed-cockpit/index.html in
+            # this test...
+            b.wait_visible("#embed-links")
 
-    @skipBrowser("Chromium cannot inspect cross-origin frames", "chromium")
+    def testNoMultiHost(self):
+        self.testBasic(allow_multi_host=False)
+
+    @testlib.skipBrowser("Chromium cannot inspect cross-origin frames", "chromium")
     def testCrossOrigin(self):
         b = self.browser
         m = self.machine
@@ -98,10 +95,10 @@ Shell=/shell/index.html
         b.switch_to_frame("embed-full")
 
         # X-Frame-Options sameorigin blocks frame
-        if b.cdp.browser.name == "firefox":
-            b.wait_visible("body.neterror")
+        if b.browser == "firefox":
+            b.wait_visible("body.felt-privacy-body")
         self.assertFalse(b.is_present("#login"))
 
 
 if __name__ == '__main__':
-    test_main()
+    testlib.test_main()
